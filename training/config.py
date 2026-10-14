@@ -32,7 +32,7 @@ class Config:
     epochs: int = 20
     batch_size: int = 16
     num_workers: int = 4
-    seed: int = 2027
+    seed: int = 42
     loss: str = "mae"
     nlos_alpha: float = 0.0
     lr: float = 3e-4

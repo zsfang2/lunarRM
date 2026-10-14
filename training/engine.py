@@ -8,6 +8,7 @@ import random
 import numpy as np
 import torch
 from torch.utils.data import DataLoader
+from tqdm import tqdm
 
 from training.checkpoint import atomic_save, read_checkpoint, restore_rng, rng_state, validate_resume
 from training.config import resolve_config, validate_runtime
@@ -94,28 +95,32 @@ def train(cfg, *, until_epoch=None):
         updates, skipped, valid, empty_batches, clipped = 0, 0, 0, 0, 0
         loss_sum, error_sum = 0.0, 0.0
         lr = optimizer.param_groups[0]["lr"]
-        for batch in loader:
-            optimizer.zero_grad(set_to_none=True)
-            tensors = {k: v.to(cfg.device) for k, v in batch.items() if isinstance(v, torch.Tensor)}
-            with torch.autocast(device_type=torch.device(cfg.device).type, enabled=cfg.amp):
-                pred = model(tensors["features"], tensors.get("baseline_db"))
-            result = masked_band_loss(pred, tensors["training_target_db"], tensors["valid_mask"], batch["band"],
-                                      kind=cfg.loss, geometric_los=tensors.get("geometric_los"), nlos_alpha=cfg.nlos_alpha)
-            skipped += result["skipped_items"]
-            valid += result["valid_pixels"]
-            clipped += int(batch["clipped_valid_pixels"].sum())
-            if result["loss"] is None:
-                empty_batches += 1
-                continue
-            scaler.scale(result["loss"]).backward()
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), float("inf"), error_if_nonfinite=True)
-            scaler.step(optimizer)
-            scaler.update()
-            updates += 1
-            global_step += 1
-            loss_sum += result["loss"].item()
-            error_sum += result["error"].item()
+        with tqdm(loader, desc=f"Train {epoch}/{cfg.epochs}", unit="batch",
+                  dynamic_ncols=True, disable=None) as progress:
+            for batch in progress:
+                optimizer.zero_grad(set_to_none=True)
+                tensors = {k: v.to(cfg.device) for k, v in batch.items() if isinstance(v, torch.Tensor)}
+                with torch.autocast(device_type=torch.device(cfg.device).type, enabled=cfg.amp):
+                    pred = model(tensors["features"], tensors.get("baseline_db"))
+                result = masked_band_loss(pred, tensors["training_target_db"], tensors["valid_mask"], batch["band"],
+                                          kind=cfg.loss, geometric_los=tensors.get("geometric_los"), nlos_alpha=cfg.nlos_alpha)
+                skipped += result["skipped_items"]
+                valid += result["valid_pixels"]
+                clipped += int(batch["clipped_valid_pixels"].sum())
+                if result["loss"] is None:
+                    empty_batches += 1
+                    progress.set_postfix(loss="empty mask", skipped=empty_batches, refresh=False)
+                    continue
+                scaler.scale(result["loss"]).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), float("inf"), error_if_nonfinite=True)
+                scaler.step(optimizer)
+                scaler.update()
+                updates += 1
+                global_step += 1
+                loss_sum += result["loss"].item()
+                error_sum += result["error"].item()
+                progress.set_postfix(loss=f"{loss_sum / updates:.5f}", lr=f"{lr:.2g}", refresh=False)
         # The schedule advances per epoch even when every training mask is empty.
         # Explicit epoch avoids the optimizer-order warning on a zero-update epoch.
         if updates:
@@ -126,7 +131,8 @@ def train(cfg, *, until_epoch=None):
                 group["lr"] = value
             scheduler._last_lr = [group["lr"] for group in optimizer.param_groups]
             scheduler._step_count += 1
-        validation = evaluate_model(model, val_set, batch_size=cfg.batch_size, device=cfg.device, num_workers=cfg.num_workers)
+        validation = evaluate_model(model, val_set, batch_size=cfg.batch_size, device=cfg.device, num_workers=cfg.num_workers,
+                                    progress_desc=f"Val {epoch}/{cfg.epochs}")
         score = selection_score(validation) if validation["equal_band_rmse_db"] is not None else None
         improved = score is not None and (best_metric is None or score < best_metric)
         if improved:
@@ -152,5 +158,10 @@ def train(cfg, *, until_epoch=None):
             stream.write(json.dumps(log, allow_nan=False) + "\n")
             stream.flush()
             os.fsync(stream.fileno())
-        print(json.dumps(log, allow_nan=False), flush=True)
+        loss_text = f"{loss_sum / updates:.5f}" if updates else "N/A"
+        score_text = f"{score:.4f}" if score is not None else "N/A"
+        best_text = f"{best_metric:.4f}" if best_metric is not None else "N/A"
+        print(f"Epoch {epoch}/{cfg.epochs} | loss={loss_text} | "
+              f"val RMSE={score_text} dB | best={best_text} dB"
+              + (" | saved best.pt" if improved else ""), flush=True)
     return last

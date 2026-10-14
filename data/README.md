@@ -1,7 +1,7 @@
 # 数据加载
 
 默认目录在 [paths.py](paths.py) 的 `DEFAULT_DATA_ROOT` 中设置；也可用训练参数 `--data-root` 覆盖。
-数据位于仓库外，无需复制或重新预处理。所有数组以只读方式加载。
+通过 `--data-root /path/to/lunarRM` 指向已解压的数据集目录，所有数组以只读方式加载。
 
 支持以下官方合并格式（train 和 val 各一套）：
 
@@ -24,6 +24,6 @@ train_mask58.npy
 
 [loader.py](loader.py) 负责读取与特征组装，自动按模型配置计算所需输入；
 [features.py](features.py) 为固定物理/几何计算，无可训练参数。
-训练和验证共用此流程，不需要单独运行特征脚本。GT 与有效 mask 仅参与损失/评价，不作为网络输入。
+训练和验证自动调用同一特征流程。GT 与有效 mask 用于计算损失和评价指标。
 [transforms.py](transforms.py) 管理归一化与训练增强，验证不增强。
 可通过 `--cache-dir cache/physics` 启用固定特征缓存。

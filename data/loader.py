@@ -27,7 +27,7 @@ class LunarDataset(Dataset):
     """
 
     def __init__(self, root, split="train", bands=BANDS, features=("height", "tx", "band"),
-                 *, augment=False, seed=2027, target_mode="raw_db", need_los=False,
+                 *, augment=False, seed=42, target_mode="raw_db", need_los=False,
                  profile_step_m=1.0, receiver_chunk_size=128, feature_dtype="float32",
                  memory_budget_mb=64, cache_dir=None):
         self.root = Path(root).resolve()

@@ -2,6 +2,7 @@
 
 import torch
 from torch.utils.data import DataLoader, Subset
+from tqdm import tqdm
 from training.metrics import BandMetrics
 
 
@@ -14,7 +15,7 @@ def evaluation_indices(dataset, max_per_band=None):
 
 
 def evaluate_model(model, dataset, *, batch_size=16, device="cpu", num_workers=0, max_per_band=None,
-                   grouped=False, coverage_edges=(0.5, 0.9)):
+                   grouped=False, coverage_edges=(0.5, 0.9), progress_desc="Val"):
     if dataset.split != "val" or dataset.augment:
         raise ValueError("evaluation requires unaugmented fixed val data")
     if type(batch_size) is not int or batch_size < 1 or type(num_workers) is not int or num_workers < 0:
@@ -33,8 +34,9 @@ def evaluate_model(model, dataset, *, batch_size=16, device="cpu", num_workers=0
     from training.reporting import GroupedMetrics
     diagnostic = GroupedMetrics(coverage_edges) if grouped else None
     try:
-        with torch.inference_mode():
-            for batch in loader:
+        with torch.inference_mode(), tqdm(loader, desc=progress_desc, unit="batch",
+                                          dynamic_ncols=True, disable=None) as progress:
+            for batch in progress:
                 features = batch["features"].to(device)
                 baseline = batch.get("baseline_db")
                 pred = model(features, baseline.to(device) if baseline is not None else None)

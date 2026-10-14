@@ -6,7 +6,7 @@ from torch.utils.data import Sampler
 
 
 class BalancedBatchSampler(Sampler):
-    def __init__(self, rows_per_band, num_bands, batch_size, seed=2027):
+    def __init__(self, rows_per_band, num_bands, batch_size, seed=42):
         for name, value in (("rows_per_band", rows_per_band), ("num_bands", num_bands),
                             ("batch_size", batch_size)):
             if type(value) is not int or value < 1:

@@ -3,7 +3,7 @@
   "epochs": 20,
   "batch_size": 16,
   "num_workers": 4,
-  "seed": 2027,
+  "seed": 42,
   "lr": 0.0003,
   "weight_decay": 0.0001
 }
