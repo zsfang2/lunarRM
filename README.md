@@ -1,7 +1,11 @@
 # LunarRM
 
 月面双频路径损耗预测：输入地形、发射机位置和频段，输出 256×256 路径损耗图（dB）。
-使用官方 train/val 划分。模型方案由本项目设计与实现；目前没有正式训练结果。
+使用官方 train/val 划分。已有 Tiny U-Net 的最佳完整验证双频平均 RMSE 为 6.3475 dB。
+
+当前分支 `feat/frequency-film` 用于实现共享几何残差 U-Net 与频率 FiLM，新方案尚待实施和验证。
+设计与验收见 [项目文档](docs/README.md)。旧 RLDiff 两阶段扩散方案已保存在
+`archive/rldiff-before-frequency-film-20261026` 分支（提交 `451f1c7`）。
 
 ## 文件结构
 
@@ -16,6 +20,7 @@ lunarRM/
 ├── train.py                    训练入口，默认训练完整模型
 ├── run_train.sh                转入仓库目录并调用 train.py
 ├── evaluate.py                 加载权重，独立评价验证集
+├── docs/                       新方案草稿、实施计划及归档说明
 ├── data/
 │   ├── README.md               数据格式与加载说明
 │   ├── paths.py                默认数据集路径
