@@ -15,6 +15,10 @@
 [network.py](network.py) 包含轻量 U-Net 和输出组合；[unet.py](unet.py) 是普通 U-Net 容量对照。
 [presets.py](presets.py) 定义模型所需特征和输出方式。
 
+`network.compose_pathloss_db` 提供新频率模型的输出契约：`FSPL + signed_residual_db`，
+每网络单位为1dB，不使用ReLU或裁剪；关闭FSPL时直接输出dB。目前该函数和数据适配已实现，
+新共享主干/FiLM及实验工厂尚待接入。现有模型仍使用上述208倍输出定义，不改变旧权重含义。
+
 ## 可选对照
 
 以下对照用于分析各项设计的贡献，可按实验目标选用。

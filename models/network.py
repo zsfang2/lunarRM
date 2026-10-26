@@ -7,6 +7,32 @@ from torch.nn import functional as F
 from models.unet import LunarUNet
 
 
+def compose_pathloss_db(value_db, baseline_db=None, *, use_fspl=True):
+    """Compose signed dB at exactly 1 dB per network unit; no clipping/offset.
+
+    New frequency models use this contract. Legacy RadioMapModel retains its
+    historical 208-scale heads for checkpoint compatibility.
+    """
+    if value_db.ndim != 4 or value_db.shape[1] != 1 or not value_db.is_floating_point():
+        raise ValueError("network output must have floating (B,1,H,W) shape")
+    if not torch.isfinite(value_db).all():
+        raise ValueError("network output must be finite dB")
+    if type(use_fspl) is not bool:
+        raise ValueError("use_fspl must be boolean")
+    if not use_fspl:
+        return value_db
+    if baseline_db is None or baseline_db.shape != value_db.shape:
+        raise ValueError("baseline_db must have matching (B,1,H,W) shape")
+    if baseline_db.device != value_db.device or not baseline_db.is_floating_point():
+        raise ValueError("baseline must be floating dB on the output device")
+    if not torch.isfinite(baseline_db).all():
+        raise ValueError("baseline must be finite dB")
+    result = baseline_db + value_db
+    if not torch.isfinite(result).all():
+        raise ValueError("composed pathloss must be finite dB")
+    return result
+
+
 class SeparableBlock(nn.Sequential):
     def __init__(self, in_channels, out_channels, groups):
         layers = []

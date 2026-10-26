@@ -137,6 +137,13 @@ class InputArrayStore:
     def _array_identity(self, field, array):
         return {**file_identity(self.paths[field]), "shape": list(array.shape), "dtype": str(array.dtype)}
 
+    def validate_input_identity(self):
+        """Reject input files changed after this view was constructed."""
+        for name, expected in self.input_identity["files"].items():
+            actual = file_identity(self.root / name, content_hash="sha256" in expected)
+            if any(actual[key] != expected[key] for key in actual):
+                raise ValueError(f"input identity changed: {name}")
+
     def attach_supervision(self, bands):
         if self.split == "test":
             raise ValueError("test supervision is withheld")

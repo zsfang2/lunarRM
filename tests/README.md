@@ -14,5 +14,11 @@ The optional real-data cases compare eight train/val × single/multi × band ite
 the published loader without normalizing labels. An explicitly supplied invalid data
 root fails; only an unset root skips these two cases. Fixtures never write to that root.
 
-These checks currently cover the input and geometry layer; model/training/export
-checks will be added alongside those implementations.
+Normalization tests compare streamed train moments with independent float64
+pixel formulas, verify frozen replay and validation independence, reject invalid
+artifacts/double application, and exercise normalized input-only views. FSPL
+tests compare distance/Hz formulas, legacy calls and signed 1 dB output composition.
+The tests also exercise persistent spawned workers; restricted environments
+must permit local process-sharing sockets for that test to run.
+
+Model/training/export checks will be added alongside those implementations.

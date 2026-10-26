@@ -44,8 +44,35 @@ def fspl_db(dem_m, tx, frequency_hz, *, spacing_m=1.0, dtype=np.float64):
     if isinstance(frequency_hz, bool) or not np.isscalar(frequency_hz) or not np.isfinite(frequency_hz) or frequency_hz <= 0:
         raise ValueError("frequency must be positive finite Hz")
     distance = distance_3d(dem_m, tx, spacing_m=spacing_m, dtype=dtype)
+    return fspl_from_distance(distance, frequency_hz, dtype=dtype, min_distance_m=None)
+
+
+def fspl_from_distance(distance_m, frequency_hz, *, dtype=np.float64, min_distance_m=1e-3):
+    """Free-space dB from raw antenna metres and Hz, with explicit protection.
+
+    None preserves the legacy caller's strictly positive distance convention.
+    The default protects zero/tiny distances; negative or nonfinite inputs fail.
+    """
+    dtype = np.dtype(dtype)
+    if dtype not in (np.dtype("float32"), np.dtype("float64")):
+        raise ValueError("FSPL dtype must be float32 or float64")
+    if (isinstance(frequency_hz, (bool, np.bool_)) or not np.isscalar(frequency_hz)
+            or not np.isfinite(frequency_hz) or frequency_hz <= 0):
+        raise ValueError("frequency must be positive finite Hz")
+    distance = np.asarray(distance_m, dtype=dtype)
+    if not np.isfinite(distance).all() or (distance < 0).any():
+        raise ValueError("distance must be nonnegative finite metres")
+    if min_distance_m is not None:
+        if (isinstance(min_distance_m, (bool, np.bool_)) or not np.isscalar(min_distance_m)
+                or not np.isfinite(min_distance_m) or min_distance_m <= 0):
+            raise ValueError("minimum distance must be positive finite metres")
+        distance = np.maximum(distance, min_distance_m)
+    if (distance <= 0).any():
+        raise ValueError("distance must be positive after protection")
     # Sum logarithms to avoid overflow of the distance-frequency product.
     result = 20 * np.log10(distance) + 20 * math.log10(frequency_hz) + 20 * math.log10(4 * math.pi / SPEED_OF_LIGHT_M_S)
+    if not np.isfinite(result).all():
+        raise ValueError("FSPL is not finite in requested precision")
     return result.astype(dtype)
 
 

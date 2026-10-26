@@ -15,6 +15,7 @@ from data.loader import LunarDataset, LunarInputDataset, LunarGeometryDataset
 from data.storage import read_index
 from data.transforms import spatial_transform
 from training.evaluation import evaluate_model
+from data.normalization import FrozenNormalization, NormalizedDataset, fit_normalization
 
 
 def write_index(root, split, rows):
@@ -263,3 +264,130 @@ def test_real_official_parity(split):
             assert item["hm_row"] == int(ds.rows[idx]["hm_row"]) and item["index_row"] == idx
             assert (item["tx_row"], item["tx_col"]) == (int(ds.rows[idx]["tx_row"]), int(ds.rows[idx]["tx_col"]))
             print(f"official parity: {split}/{group}/{band} row={idx} sample={item['sample_id']}")
+
+
+def test_train_statistics_weighting_and_order(data_root):
+    ds = LunarInputDataset(data_root, bands=("415", "58"))
+    norm = fit_normalization(ds)
+    artifact = norm.to_dict()
+    rr, cc = np.indices((256, 256), dtype=np.float64)
+    raw = []
+    for row in ds.rows:
+        dem = np.asarray(ds.store.array("hm")[int(row["hm_row"])], dtype=np.float64)
+        r, c = int(row["tx_row"]), int(row["tx_col"])
+        dx, dy, dz = cc-c, rr-r, dem-dem[r,c]-2
+        raw.append(np.stack([dx, dy, dz, np.log(np.sqrt(dx*dx+dy*dy+dz*dz))]))
+    raw = np.stack(raw)
+    expected_rms = np.sqrt((raw[:, :3]**2).mean(axis=(0,2,3)))
+    stats = artifact["statistics"]
+    np.testing.assert_allclose(stats["rms_xyz"], expected_rms, rtol=1e-12)
+    assert stats["log_distance_mean"] == pytest.approx(raw[:,3].mean(), abs=1e-12)
+    assert stats["log_distance_std"] == pytest.approx(raw[:,3].std(), abs=1e-12)
+    assert artifact["sample_count"] == 2 and artifact["pixel_count"] == 2*256*256
+    rows = read_index(data_root / "train_index.csv")
+    write_index(data_root, "train", list(reversed(rows)))
+    reversed_norm = fit_normalization(LunarInputDataset(data_root, bands=("58",)))
+    assert reversed_norm.to_dict()["statistics"] == stats
+
+
+def test_normalization_replay_and_no_leakage(data_root, tmp_path):
+    ds = LunarInputDataset(data_root)
+    norm = fit_normalization(ds)
+    path = tmp_path / "frozen.json"
+    norm.save(path)
+    replay = FrozenNormalization.from_file(path)
+    assert norm.to_dict() == replay.to_dict()
+    for split in ("train", "val", "test"):
+        raw = LunarInputDataset(data_root, split)
+        adapted = NormalizedDataset(raw, replay)
+        item = adapted[0]
+        assert item["features"].shape == (7,256,256)
+        torch.testing.assert_close(item["features"][0], item["raw_dem_m"][0]/496)
+        torch.testing.assert_close(item["features"][1], item["tx_map"][0])
+        assert torch.all(item["features"][6] == np.float32(np.log(415e6/1e9)))
+        assert item["normalization_id"] == norm.identity
+        assert item["baseline_db"].shape == (1,256,256)
+        torch.testing.assert_close(norm.apply(raw[0])["features"], item["features"], rtol=0, atol=0)
+        with pytest.raises(ValueError, match="already"):
+            norm.apply(item)
+        with pytest.raises(ValueError, match="already"):
+            NormalizedDataset(adapted, replay)
+    for split in ("val", "test"):
+        with pytest.raises(ValueError, match="train"):
+            fit_normalization(LunarInputDataset(data_root, split))
+        np.save(data_root / f"{split}_hm.npy", np.full((1,256,256), 800, dtype="float32"))
+    assert fit_normalization(LunarInputDataset(data_root)).to_dict() == norm.to_dict()
+    high = NormalizedDataset(LunarInputDataset(data_root, "val"), replay)[0]
+    assert torch.all(high["features"][0] == 1)  # recorded clipping applies only to H
+    assert high["raw_dem_m"][0,0,0] == 800
+    with pytest.raises(ValueError, match="augmentation"):
+        fit_normalization(LunarInputDataset(data_root, augment=True))
+
+
+def test_zero_scale_and_incompatible_normalization(data_root, tmp_path):
+    np.save(data_root / "train_hm.npy", np.zeros((1,256,256), dtype="float32"))
+    ds = LunarInputDataset(data_root)
+    ds.geometry_config.update(tx_agl_m=1, rx_agl_m=1, min_distance_m=1e6)
+    norm = fit_normalization(ds)
+    assert set(norm.to_dict()["zero_scale_channels"]) == {"dz", "log_distance"}
+    normalized = norm.apply(ds[0])
+    assert torch.isfinite(normalized["features"]).all()
+    torch.testing.assert_close(normalized["features"][4:6], torch.zeros_like(normalized["features"][4:6]), atol=1e-6, rtol=0)
+    with pytest.raises(ValueError, match="geometry"):
+        NormalizedDataset(LunarInputDataset(data_root), norm)
+    with pytest.raises(FileNotFoundError):
+        FrozenNormalization.from_file(tmp_path / "absent.json")
+    for field, value in (("feature_names", ["tx", "H"]), ("format_version", 999),
+                         ("units", ["MHz"]), ("statistics", {"rms_xyz": [0,0,0]})):
+        artifact = norm.to_dict()
+        artifact[field] = value
+        with pytest.raises(ValueError):
+            FrozenNormalization(artifact)
+    artifact = norm.to_dict()
+    artifact["statistics"]["rms_xyz"][0] = float("nan")
+    with pytest.raises(ValueError):
+        FrozenNormalization(artifact)
+
+
+def test_normalized_input_guards_and_no_supervision(data_root, tmp_path, monkeypatch):
+    ds = LunarInputDataset(data_root)
+    norm = fit_normalization(ds)
+    path = tmp_path / "frozen.json"
+    norm.save(path)
+    with pytest.raises(FileExistsError):
+        norm.save(path)
+    bad = ds[0]
+    bad["frequency_hz"] = 415  # MHz as Hz must not silently enter the model.
+    with pytest.raises(ValueError, match="Hz"):
+        norm.apply(bad)
+    for split in ("val", "test"):
+        raw = LunarInputDataset(data_root, split)
+        original = raw.store.array
+        def inputs_only(field, original=original):
+            assert field == "hm"
+            return original(field)
+        monkeypatch.setattr(raw.store, "array", inputs_only)
+        sample = NormalizedDataset(raw, norm)[0]
+        assert "target_db" not in sample and sample["features"].shape == (7, 256, 256)
+        assert torch.isfinite(sample["baseline_db"]).all()
+    dem = np.load(data_root / "train_hm.npy")
+    np.save(data_root / "train_hm.npy", dem+1)
+    with pytest.raises(ValueError, match="identity"):
+        fit_normalization(ds)
+    with pytest.raises(ValueError, match="identity"):
+        NormalizedDataset(LunarInputDataset(data_root), norm)
+
+
+def test_normalized_augmentation_and_unclipped_geometry(data_root, monkeypatch):
+    norm = fit_normalization(LunarInputDataset(data_root))
+    monkeypatch.setattr("data.loader.augment_code", lambda *args: 5)
+    raw = LunarGeometryDataset(data_root, augment=True)
+    sample = NormalizedDataset(raw, norm)[0]
+    torch.testing.assert_close(sample["features"], norm.apply(raw[0])["features"])
+    assert sample["features"][2:4].abs().max() > 1
+    dem = sample["raw_dem_m"][0].numpy().astype(np.float64)
+    r, c = sample["tx_row"], sample["tx_col"]
+    rr, cc = np.indices(dem.shape)
+    distance = np.sqrt((cc-c)**2 + (rr-r)**2 + (dem-dem[r,c]-2)**2)
+    reference = 20*np.log10(4*np.pi*distance*sample["frequency_hz"]/299792458.)
+    np.testing.assert_allclose(sample["baseline_db"][0], reference, rtol=0, atol=1e-4)

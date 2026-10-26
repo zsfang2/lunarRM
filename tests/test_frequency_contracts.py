@@ -5,6 +5,9 @@ import pytest
 
 from data.geometry import GEOMETRY_CHANNELS, physical_geometry
 from data.transforms import spatial_transform
+from data.features import fspl_from_distance, fspl_db
+from models.network import compose_pathloss_db
+import torch
 
 
 @pytest.mark.parametrize("code", range(8))
@@ -60,3 +63,44 @@ def test_invalid_geometry_configuration(kwargs):
 def test_invalid_dem_and_tx(dem, tx):
     with pytest.raises(ValueError):
         physical_geometry(dem, tx)
+
+
+@pytest.mark.parametrize("dtype,atol", [(np.float64, 1e-11), (np.float32, 1e-4)])
+def test_fspl_distance_reference_and_legacy(dtype, atol):
+    distance = np.array([1e-3, 2, 4, 127, 360], dtype=dtype)
+    expected = 20 * np.log10(4*np.pi * distance.astype(np.float64) * 415e6 / 299792458.)
+    low = fspl_from_distance(distance, 415e6, dtype=dtype)
+    high = fspl_from_distance(distance, 5775e6, dtype=dtype)
+    np.testing.assert_allclose(low, expected, atol=atol, rtol=0)
+    np.testing.assert_allclose(high-low, 20*np.log10(5775/415), atol=atol, rtol=0)
+    assert low[2]-low[1] == pytest.approx(20*np.log10(2), abs=atol)
+    dem = np.arange(35).reshape(5, 7) * .25
+    rr, cc = np.indices(dem.shape)
+    exact_distance = np.sqrt((rr-2)**2 + (cc-4)**2 + (dem-dem[2,4]-2)**2)
+    old_reference = 20*np.log10(exact_distance.astype(dtype)) + 20*np.log10(415e6) + 20*np.log10(4*np.pi/299792458.)
+    np.testing.assert_allclose(fspl_db(dem, (2,4), 415e6, dtype=dtype), old_reference, atol=atol, rtol=0)
+
+
+@pytest.mark.parametrize("distance,f", [(np.array([-1]), 415e6), (np.array([np.nan]), 415e6),
+    (np.array([np.inf]), 415e6), (np.array([1]), 0), (np.array([1]), -1),
+    (np.array([1]), np.inf), (np.array([1]), True)])
+def test_fspl_rejects_invalid_physics(distance, f):
+    with pytest.raises(ValueError):
+        fspl_from_distance(distance, f)
+
+
+def test_fspl_minimum_and_signed_output():
+    baseline = fspl_from_distance(np.array([0, 1e-10, 1e-3]), 415e6)
+    np.testing.assert_array_equal(baseline, np.repeat(baseline[-1], 3))
+    base = torch.tensor(baseline, dtype=torch.float32).reshape(1, 1, 1, 3)
+    residual = torch.tensor([0., -4., 2.], requires_grad=True).reshape_as(base)
+    pred = compose_pathloss_db(residual, base)
+    torch.testing.assert_close(pred, base+residual, atol=0, rtol=0)
+    assert pred[0,0,0,1] < base[0,0,0,1]
+    assert compose_pathloss_db(residual, None, use_fspl=False) is residual
+    grad, = torch.autograd.grad(pred.sum(), residual)
+    torch.testing.assert_close(grad, torch.ones_like(residual))
+    with pytest.raises(ValueError, match="shape"):
+        compose_pathloss_db(residual, base.reshape(3))
+    with pytest.raises(ValueError, match="finite"):
+        compose_pathloss_db(torch.full_like(base, torch.nan), base)

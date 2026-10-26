@@ -277,6 +277,8 @@ class LunarInputDataset(Dataset):
         geometry = physical_geometry(arrays["raw_dem_m"], (r, c), **self.geometry_config)
         return {**{name: torch.from_numpy(value[None]) for name, value in arrays.items()},
                 "raw_geometry": torch.from_numpy(geometry["channels"]),
+                "geometry_config": self.geometry_config.copy(),
+                "input_contract": "raw-antenna-geometry-v1",
                 "distance_m": torch.from_numpy(geometry["distance_m"][None]),
                 "frequency_hz": BAND_FREQUENCIES_HZ[band],
                 "log_frequency": float(np.log(BAND_FREQUENCIES_HZ[band] / 1e9)),
