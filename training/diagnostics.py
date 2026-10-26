@@ -96,9 +96,10 @@ def render_pair(arrays, limits, stem):
                    (arrays["prediction_difference_db"][1], "C 5775 - 415 MHz (full map)", "difference_db"),
                    (arrays["intersection_mask"], "Two-band valid intersection", "mask")])
     fig,axes=plt.subplots(4,4,figsize=(16,14),constrained_layout=True)
+    color_maps = {"difference_db": "coolwarm", "mask": "gray_r"}
     try:
         for ax,(value,title,quantity) in zip(axes.flat,panels):
-            cmap=plt.get_cmap("coolwarm" if quantity=="difference_db" else "gray_r" if quantity=="mask" else "viridis").with_extremes(bad=INVALID_COLOR)
+            cmap=plt.get_cmap(color_maps.get(quantity, "viridis")).with_extremes(bad=INVALID_COLOR)
             im=ax.imshow(np.ma.masked_invalid(value),origin="upper",cmap=cmap,
                          vmin=limits[quantity][0],vmax=limits[quantity][1])
             ax.axhline(int(arrays["profile_row"]),color="white",linestyle=":",linewidth=.6)
