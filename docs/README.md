@@ -4,6 +4,7 @@
 
 - [prompt.md](prompt.md)：用户原始项目草稿，内容保持不变。
 - [plan.md](plan.md)：已审阅的实施计划、验收标准及用户确认的分支调整。
+- [audit.md](audit.md)：数据接口、模板、单位、原版三阶段依赖及实施前核验记录。
 
 旧 RLDiff 两阶段扩散方案、相关说明和当时的完整工作区代码保存在
 `archive/rldiff-before-frequency-film-20261026` 分支，快照提交为 `451f1c7`。
