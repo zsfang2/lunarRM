@@ -85,3 +85,11 @@ all optimization in these regressions uses temporary synthetic data and independ
 The Round10 host run executes the CUDA regression and both worker cases: 140 passed
 in 110.57 seconds. Two deprecation warnings come from deliberately exercising the legacy
 GradScaler fallback on the installed newer PyTorch; old versions were not installed.
+
+Evaluation precision regressions check frequency FP32/TF32-off behavior inside an
+outer autocast context, restoration on success and forward failure, and unchanged
+legacy evaluation behavior. A CUDA case compares all four actual shared-model outputs
+with persisted predict_maps arrays at the same batch size, then checks reported RMSE
+against an independent float64 reference. It uses an untrained inference fixture.
+The Round11 host run passes all 145 tests in 113.08 seconds, including both CUDA cases
+and worker IPC tests; the two legacy GradScaler deprecation warnings remain expected.

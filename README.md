@@ -36,7 +36,7 @@ LUNAR_TEST_DATA_ROOT="$LUNAR_DATA_ROOT" python -B -m pytest -q tests
 
 CUDA 构建需与本机驱动兼容；也可使用 `--device cpu`。沙箱若无法连接 GPU 或创建
 DataLoader 共享 socket，需在允许这些资源的环境验证；不能由此断言宿主没有 CUDA。
-审查修复后的完整回归 **140 passed**，包含真实CUDA FP16溢出恢复测试；
+审查修复后的完整回归 **145 passed**，包含CUDA FP16溢出恢复及评价/导出精度一致性测试；
 此前Round8受限独立审查为 **131 passed、2 worker socket 失败**。
 未安装 A 的额外依赖。所有数据只读，输出必须在数据根目录外。
 

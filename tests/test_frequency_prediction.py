@@ -205,3 +205,85 @@ def test_rejects_damaged_maps_and_metadata(tmp_path, damage):
     with pytest.raises(ValueError):
         export_template(manifest_path, source, tmp_path / "out.csv")
     assert not (tmp_path / "out.csv").exists()
+
+
+@pytest.mark.parametrize("frequency", [False, True])
+@pytest.mark.parametrize("failure", [False, True])
+def test_evaluation_precision_scope_and_restoration(data_root, checkpoint, monkeypatch, frequency, failure):
+    import training.evaluation as evaluation
+    from training.frequency_checkpoint import load_inference
+    from data.loader import LunarDataset
+    if frequency:
+        model, dataset, _ = load_inference(checkpoint, data_root=data_root, supervised=True)
+    else:
+        model, dataset = torch.nn.Identity(), LunarDataset(data_root, "val")
+    model.train()
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", True)
+    monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", True)
+    calls = []
+    def probe(model, batch, **kwargs):
+        assert not model.training
+        assert torch.backends.cuda.matmul.allow_tf32 is (not frequency)
+        assert torch.backends.cudnn.allow_tf32 is (not frequency)
+        product = torch.mm(torch.ones(2, 2), torch.ones(2, 2))
+        assert product.dtype == (torch.float32 if frequency else torch.bfloat16)
+        calls.append(True)
+        if failure:
+            raise RuntimeError("injected evaluation forward failure")
+        return batch["target_db"].clone()
+    monkeypatch.setattr(evaluation, "forward_batch", probe)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        if failure:
+            with pytest.raises(RuntimeError, match="injected evaluation"):
+                evaluation.evaluate_model(model, dataset, batch_size=2, max_per_band=1)
+        else:
+            report = evaluation.evaluate_model(model, dataset, batch_size=2, max_per_band=1)
+            assert report["mean_rmse"] == 0 and report["items_seen"] == 2
+        assert torch.mm(torch.ones(2, 2), torch.ones(2, 2)).dtype == torch.bfloat16
+    assert calls and model.training
+    assert torch.backends.cuda.matmul.allow_tf32 and torch.backends.cudnn.allow_tf32
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="matched CUDA evaluation/prediction precision")
+def test_cuda_evaluation_matches_exported_predictions(data_root, checkpoint, tmp_path, monkeypatch):
+    import training.evaluation as evaluation
+    from training.frequency_checkpoint import load_inference
+    from training.prediction import predict_maps
+    model, dataset, _ = load_inference(checkpoint, data_root=data_root, device="cuda:0", supervised=True)
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", True)
+    monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", True)
+    captured = {}
+    original_forward = evaluation.forward_batch
+    def capture(model, batch, **kwargs):
+        value = original_forward(model, batch, **kwargs)
+        for band, sid, output in zip(batch["band"], batch["sample_id"], value):
+            captured[(band, sid)] = output.cpu().numpy().copy()
+        return value
+    monkeypatch.setattr(evaluation, "forward_batch", capture)
+    out = tmp_path.parent / (tmp_path.name + "-precision")
+    with torch.autocast("cuda", dtype=torch.float16):
+        report = evaluation.evaluate_model(model, dataset, device="cuda:0", batch_size=2)
+        result = predict_maps(checkpoint, data_root=data_root, split="val", device="cuda:0",
+                              batch_size=2, output_dir=out)
+        assert torch.is_autocast_enabled()
+    assert torch.backends.cuda.matmul.allow_tf32 and torch.backends.cudnn.allow_tf32
+    manifest = json.loads(Path(result["manifest"]).read_text())
+    assert len(manifest["maps"]) == len(captured) == 4
+    for record in manifest["maps"]:
+        np.testing.assert_array_equal(np.load(out / record["path"]),
+                                      captured[(record["band"], record["sample_id"])])
+    # Independent float64 metric reference over the identical exported outputs.
+    rmses = []
+    for band, key in (("415", "rmse_415mhz"), ("58", "rmse_5775mhz")):
+        sse, count = 0., 0
+        for sample in dataset:
+            if sample["band"] != band:
+                continue
+            mask = sample["valid_mask"].numpy().astype(bool)
+            prediction = captured[(band, sample["sample_id"])].astype(np.float64)
+            error = prediction[mask] - sample["target_db"].numpy().astype(np.float64)[mask]
+            sse += np.sum(error**2)
+            count += error.size
+        rmses.append(float(np.sqrt(sse/count)))
+        assert report[key] == pytest.approx(rmses[-1], abs=1e-8, rel=0)
+    assert report["mean_rmse"] == pytest.approx(sum(rmses)/2, abs=1e-8, rel=0)

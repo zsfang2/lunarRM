@@ -1,11 +1,14 @@
 """Complete validation or explicitly labelled fixed per-band subsets."""
 
+from contextlib import nullcontext
+
 import torch
 from torch.utils.data import DataLoader, Subset
 from tqdm import tqdm
 from training.metrics import BandMetrics
 from models.network import forward_batch
 from training.validation_population import classify_coverage, dataset_source_identity
+from training.prediction import full_precision
 
 
 def evaluation_indices(dataset, max_per_band=None):
@@ -53,8 +56,11 @@ def evaluate_model(model, dataset, *, batch_size=16, device="cpu", num_workers=0
     metrics, seen = BandMetrics(), []
     from training.reporting import GroupedMetrics
     diagnostic = GroupedMetrics(coverage_edges) if grouped else None
+    precision = full_precision() if strict_population else nullcontext()
+    autocast = (torch.autocast(torch.device(device).type, enabled=False)
+                if strict_population else nullcontext())
     try:
-        with torch.inference_mode(), tqdm(loader, desc=progress_desc, unit="batch",
+        with precision, autocast, torch.inference_mode(), tqdm(loader, desc=progress_desc, unit="batch",
                                           dynamic_ncols=True, disable=None) as progress:
             for batch in progress:
                 pred = forward_batch(model, batch, device=device)

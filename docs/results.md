@@ -126,6 +126,7 @@ task12通过Humanize技能的`ask-codex.sh`独立分析路由执行；
 | 完整作者回归 | 0，133 passed，92.91s | `round8_final_tests.log` |
 | 独立受限回归 | 1，131 passed / 2 failed，153.45s | `round-8-review-tests.log` |
 | Round10审查修复后完整回归 | 0，140 passed，110.57s | `round10_final_tests.log` |
+| Round11评价精度修复后完整回归 | 0，145 passed，113.08s | `round11_final_tests.log` |
 
 完整测试命令为`LUNAR_TEST_DATA_ROOT="$LUNAR_DATA_ROOT" python -B -m pytest -q -s tests`。
 两项受限失败为`test_workers_resume_consumed_not_prefetched`和`test_epoch_shared_with_spawn_worker`，
@@ -139,6 +140,11 @@ Round10原生Code Review随后发现并修复AMP普通溢出、旧GradScaler API
 优化步，原无进展/预算停机守卫保持。缺少新版API通过模拟验证legacy回退，没有安装旧版PyTorch；
 两个deprecation warning来自该模拟。替换临时PL/mask拒绝有监督评价，无标签预测仍禁止访问标签。
 全部新增优化仅用临时合成fixture；91个真实训练/预测产物与94项原材料保护检查保持。
+
+Round11将频率模型评价统一到预测/计时的FP32、autocast关闭及TF32关闭上下文，正常/异常
+退出恢复调用方设置。新增5个回归：CPU覆盖成功/异常和旧模型行为；CUDA未训练共享模型
+fixture的同batch2四张评价输出与实际保存图逐值一致，指标通过独立float64参考。完整回归
+145 passed/113.08s，仍有2个legacy API预期warning；未新增真实优化或修改原有指标记录。
 
 没有执行正式B/C长训练、A训练、隐藏测试、全量模型验证、全模板模型预测、push或比赛上传。
 这些是原计划边界；没有将必须交付的功能延期到后续审查。原生实施审查、Code Review/fix及Finalize
