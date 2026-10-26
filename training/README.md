@@ -120,12 +120,18 @@ worker预取不推进保存游标。CPU单线程连续3步与1+2步恢复验证�
 
 缺频batch不更新参数，连续skip达到`--max-skips`（默认10）或整epoch无更新即停止；
 调度器只在有有效更新的完整epoch后推进。空epoch不会改变学习率。
+CUDA AMP的有限loss若产生溢出梯度，由GradScaler跳过更新并降低scale，记录`amp_overflow`。
+该batch计消费与训练秒，global_step/预算步数只计真正更新；history另存`optimizer_updated`，
+checkpoint保存降低后的scale，已提交边界可恢复。AMP跳步同样受上述无进展/预算限制，
+不会为了校准scale增加预算或重放batch。非AMP非有限梯度仍中断并标记不安全事务。
+GradScaler沿用新版API优先、旧`torch.cuda.amp`回退，以兼容声明的PyTorch 2.1/2.2。
 smoke验证固定single/multi子集且永远不写best.pt；正式模式在epoch末完整验证，
 只有官方4660项覆盖证明通过`require_official=True`时才更新best.pt。
 合成夹具的全遍历也不能选择正式best。
 
 `frequency_checkpoint.load_inference`可在没有训练标签和外部统计文件时独立构造模型及
-val/test输入视图。隐藏test未提供时不会改用val冒充test。
+val/test输入视图。有监督评价额外比较checkpoint记录的监督身份，替换PL或mask会拒绝；
+输入专用预测不访问这些文件。隐藏test未提供时不会改用val冒充test。
 
 ## 无标签完整图与模板导出
 

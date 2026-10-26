@@ -68,9 +68,20 @@ on an empty loader. A separate interruption between checkpoint and ledger commit
 must remain fail-closed. Controlled coverage-valid scores in these tests are
 synthetic bookkeeping inputs, not measurements on official validation data.
 
-The final source regression records 133 passing tests in an unrestricted environment;
+The Round8 source regression records 133 passing tests in an unrestricted environment;
 the independent restricted run records 131 passes and the two worker socket failures.
 Historical Tiny/physics base-versus-current numerical checks and the real B/C smoke,
 prediction/export and diagnostic evidence are consolidated in [results](../docs/results.md).
 The historical Tiny uses real protected weights; the physics compatibility checkpoint
-is explicitly synthetic. Documentation-only delivery reuses the frozen full-suite log.
+is explicitly synthetic. Round9 documentation-only delivery reused the frozen full-suite log.
+
+Review regressions simulate a missing unified GradScaler API, reject replaced PL/mask
+files during supervised checkpoint evaluation, and forbid label access during prediction.
+An optional real CUDA FP16 convolution produces a finite 20 dB residual with overflowing
+scaled gradients: it checks six skipped batches followed by two actual updates, a committed
+overflow interruption/resume, scaler state, optimizer counters, and skip/time/empty-epoch
+termination. FP32 non-finite gradients remain fail-closed. CUDA tests skip when unavailable;
+all optimization in these regressions uses temporary synthetic data and independent ledgers.
+The Round10 host run executes the CUDA regression and both worker cases: 140 passed
+in 110.57 seconds. Two deprecation warnings come from deliberately exercising the legacy
+GradScaler fallback on the installed newer PyTorch; old versions were not installed.

@@ -68,6 +68,9 @@ def validate_inference(state, cfg, dataset):
     known = state["data_identity"].get(dataset.split)
     if known is not None and known["input"] != dataset.input_identity:
         raise ValueError("checkpoint input data identity mismatch")
+    if (known is not None and dataset.has_supervision and
+            known.get("supervision") != dataset.supervision_identity):
+        raise ValueError("checkpoint supervision data identity mismatch")
 
 
 def validate_resume(state, cfg, train_set, val_set, execution, sampler, code):
@@ -114,7 +117,7 @@ def validate_resume(state, cfg, train_set, val_set, execution, sampler, code):
 
 
 def load_inference(checkpoint, *, data_root=None, split="val", device="cpu", supervised=False, cfg=None):
-    """Load embedded statistics without opening any training arrays or labels."""
+    """Replay embedded statistics; only supervised loading checks label identities."""
     from training.checkpoint import read_checkpoint
     from data.loader import dataset_from_config
     from models.network import build_model

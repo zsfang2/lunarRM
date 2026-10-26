@@ -351,3 +351,154 @@ def test_optimizer_checkpoint_interruption_stays_fail_closed(data_root, tmp_path
     with pytest.raises(ValueError, match="unsafe"):
         engine.train_frequency(replace(cfg, resume=cfg.output_dir + "/last.pt"),
                                mode="execute", max_steps=2, max_seconds=120)
+
+
+def test_scaler_fallback_when_unified_api_is_absent(data_root, tmp_path, monkeypatch):
+    from training.frequency_engine import train_frequency
+    legacy_scaler = torch.cuda.amp.GradScaler
+    calls = []
+
+    def legacy(**kwargs):
+        calls.append(kwargs)
+        return legacy_scaler(**kwargs)
+
+    monkeypatch.delattr(torch.amp, "GradScaler")
+    monkeypatch.setattr(torch.cuda.amp, "GradScaler", legacy)
+    cfg = configuration(data_root, tmp_path)
+    state = train_frequency(cfg, mode="execute", max_steps=1, max_seconds=120)
+    assert calls == [{"enabled": False}]
+    assert state["global_step"] == 1 and state["scaler"] == {}
+    recovered = train_frequency(replace(cfg, resume=cfg.output_dir + "/last.pt"), mode="execute")
+    assert recovered["global_step"] == 1 and recovered["scaler"] == {}
+
+
+@pytest.mark.parametrize("field", ["pl415", "pl58", "mask415", "mask58"])
+def test_supervised_checkpoint_rejects_changed_labels(data_root, tmp_path, monkeypatch, field):
+    import numpy as np
+    from training.frequency_engine import train_frequency
+    from training.frequency_checkpoint import load_inference
+    from training.evaluation import evaluate_checkpoint
+    cfg = configuration(data_root, tmp_path)
+    train_frequency(cfg, mode="execute", max_steps=1, max_seconds=120)
+    checkpoint = Path(cfg.output_dir) / "last.pt"
+    assert evaluate_checkpoint(cfg, checkpoint, max_per_band=1)["metrics"]["items_seen"] == 2
+    path = data_root / f"val_{field}.npy"
+    value = np.load(path)
+    value.flat[0] += 1
+    np.save(path, value)
+    with pytest.raises(ValueError, match="supervision.*identity"):
+        load_inference(checkpoint, data_root=data_root, supervised=True)
+    with pytest.raises(ValueError, match="supervision.*identity"):
+        evaluate_checkpoint(cfg, checkpoint)
+
+    # Predict still ignores even changed/missing labels, including their stat calls.
+    for path in data_root.glob("*.npy"):
+        if "_pl" in path.name or "_mask" in path.name:
+            path.unlink()
+    original_open, original_stat = Path.open, Path.stat
+    def guard(method):
+        def checked(path, *args, **kwargs):
+            assert "_pl" not in path.name and "_mask" not in path.name
+            return method(path, *args, **kwargs)
+        return checked
+    monkeypatch.setattr(Path, "open", guard(original_open))
+    monkeypatch.setattr(Path, "stat", guard(original_stat))
+    _, inputs, _ = load_inference(checkpoint, data_root=data_root)
+    assert not inputs.has_supervision and "target_db" not in inputs[0]
+
+
+def test_fp32_nonfinite_gradient_remains_unsafe(data_root, tmp_path, monkeypatch):
+    import training.frequency_engine as engine
+    original_build = engine.build_model
+    def build(cfg):
+        model = original_build(cfg)
+        next(model.parameters()).register_hook(lambda grad: torch.full_like(grad, float("inf")))
+        return model
+    monkeypatch.setattr(engine, "build_model", build)
+    cfg = configuration(data_root, tmp_path)
+    with pytest.raises(FloatingPointError, match="nonfinite parameter gradient"):
+        engine.train_frequency(cfg, mode="execute", max_steps=1, max_seconds=120)
+    ledger = json.loads(Path(cfg.output_dir + ".budget.json").read_text())
+    assert ledger["runs"][cfg.experiment]["status"] == "running"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="real CUDA FP16 GradScaler regression")
+def test_amp_overflow_commits_scale_and_resumes_actual_updates(data_root, tmp_path, monkeypatch):
+    import csv
+    import numpy as np
+    import training.frequency_engine as engine
+    from training.checkpoint import read_checkpoint
+    from test_frequency_workflow import write_index
+    # Enough batches for scale calibration before the existing empty-epoch guard.
+    with (data_root / "train_index.csv").open() as f:
+        original_rows = list(csv.DictReader(f))
+    rows = [{**original_rows[i % 2], "sample_id": f"train_terrain_{i:02d}", "tx_index": i}
+            for i in range(10)]
+    write_index(data_root, "train", rows)
+    for path in data_root.glob("train_*.npy"):
+        if "_pl" in path.name or "_mask" in path.name:
+            np.save(path, np.tile(np.load(path), (5, 1, 1) if "_pl" in path.name else (5, 1)))
+    cfg = replace(configuration(data_root, tmp_path), device="cuda:0", amp=True)
+
+    def build(_):
+        model = torch.nn.Conv2d(1, 1, 1)
+        with torch.no_grad():
+            model.weight.zero_()
+            model.bias.fill_(20)
+        return model
+
+    def forward(model, batch, *, device):
+        target = batch["training_target_db"].to(device)
+        # A finite raw-dB residual of 20 through an actual FP16 convolution.
+        return target + model(torch.zeros_like(target))
+
+    monkeypatch.setattr(engine, "build_model", build)
+    monkeypatch.setattr(engine, "forward_batch", forward)
+    monkeypatch.setattr(engine, "evaluate_model", lambda *a, **kw: {"scope": "synthetic"})
+    options = dict(mode="execute", max_steps=2, max_seconds=120)
+    full = engine.train_frequency(cfg, **options)
+    split_cfg = replace(cfg, output_dir=cfg.output_dir + "-interrupted")
+    commit = engine.BudgetLedger.commit
+    def interrupt_after_skip(ledger, checkpoint):
+        commit(ledger, checkpoint)
+        if ledger.record["consumed"] == 1:
+            raise RuntimeError("interrupt after committed overflow")
+    monkeypatch.setattr(engine.BudgetLedger, "commit", interrupt_after_skip)
+    with pytest.raises(RuntimeError, match="committed overflow"):
+        engine.train_frequency(split_cfg, **options)
+    saved = read_checkpoint(Path(split_cfg.output_dir) / "last.pt")
+    assert saved["global_step"] == saved["budget"]["steps"] == 0
+    assert saved["total_consumed"] == saved["budget"]["consumed"] == 1
+    assert saved["scaler"]["scale"] == 32768 and not saved["optimizer"]["state"]
+    assert float(saved["model"]["bias"]) == 20
+    assert saved["history"][0]["skip_reason"] == "amp_overflow"
+    assert saved["history"][0]["loss_db2"] == pytest.approx(400)
+    assert not saved["history"][0]["optimizer_updated"]
+    monkeypatch.setattr(engine.BudgetLedger, "commit", commit)
+    resumed = engine.train_frequency(replace(split_cfg, resume=split_cfg.output_dir + "/last.pt"), **options)
+    assert resumed["global_step"] == resumed["budget"]["steps"] == 2
+    assert resumed["total_consumed"] == resumed["budget"]["consumed"] == 8
+    assert resumed["scaler"]["scale"] == 1024
+    assert resumed["scheduler"]["last_epoch"] == 0  # eight of ten batches consumed
+    assert [h["optimizer_updated"] for h in resumed["history"]] == [False]*6 + [True]*2
+    assert all(h["training_seconds"] > 0 for h in resumed["history"])
+    assert all(float(v["step"]) == 2 for v in resumed["optimizer"]["state"].values())
+    assert float(resumed["model"]["bias"]) < 20
+    for key in ("model", "optimizer", "scheduler", "scaler", "rng", "sampler"):
+        assert_tree_equal(full[key], resumed[key])
+
+    # Overflow is bounded like other skipped work, including a fully skipped epoch.
+    for name, changes, limits, count, reason in (
+            ("skips", {}, {"max_skips": 2}, 2, "no_progress"),
+            ("time", {}, {"max_seconds": 1e-9}, 1, "time_budget"),
+            ("epoch", {"batch_size": 20}, {}, 1, "no_progress")):
+        stopped_cfg = replace(cfg, output_dir=cfg.output_dir + "-" + name, **changes)
+        terminal = engine.train_frequency(stopped_cfg, **{**options, **limits})
+        assert terminal["global_step"] == terminal["budget"]["steps"] == 0
+        assert terminal["total_consumed"] == count and terminal["stop_reason"] == reason
+        assert terminal["scheduler"]["last_epoch"] == 0 and not terminal["optimizer"]["state"]
+        assert terminal["scaler"]["scale"] == 65536 / 2**count
+        again = engine.train_frequency(replace(stopped_cfg, resume=stopped_cfg.output_dir + "/last.pt"),
+                                       **{**options, **limits})
+        assert again["budget"] == terminal["budget"]
+        assert again["scaler"] == terminal["scaler"]

@@ -34,7 +34,7 @@ def fixed_rows(dataset):
 
 def _live_inputs(dataset):
     dataset.validate_inputs()
-    # Supervision identities are recorded separately and never used by inference.
+    # Label-free inference never uses supervision identities.
     store = dataset.raw_dataset.store
     from data.storage import file_identity
     for name, previous in dataset.supervision_identity["files"].items():
@@ -103,7 +103,8 @@ def train_frequency(cfg, *, mode, max_steps=None, max_seconds=None, budget_file=
     model = build_model(cfg).to(cfg.device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg.epochs)
-    scaler = torch.amp.GradScaler("cuda", enabled=cfg.amp)
+    scaler = (torch.amp.GradScaler("cuda", enabled=cfg.amp) if hasattr(torch.amp, "GradScaler")
+              else torch.cuda.amp.GradScaler(enabled=cfg.amp))
     step, consumed, consecutive = 0, 0, 0
     history, best_metric, validation = [], None, None
     pending, finalized = None, False
@@ -252,14 +253,23 @@ def train_frequency(cfg, *, mode, max_steps=None, max_seconds=None, budget_file=
                 details = strict_band_mse(prediction, batch["training_target_db"].to(cfg.device),
                                           batch["valid_mask"].to(cfg.device), batch["band"])
                 loss = details["loss"]
-                updated = loss is not None
-                if updated:
+                updated = False
+                skip_reason = details["skip_reason"]
+                if loss is not None:
                     scaler.scale(loss).backward()
                     scaler.unscale_(optimizer)
-                    if any(p.grad is not None and not torch.isfinite(p.grad).all() for p in model.parameters()):
+                    if not scaler.is_enabled() and any(
+                            p.grad is not None and not torch.isfinite(p.grad).all() for p in model.parameters()):
                         raise FloatingPointError("nonfinite parameter gradient; unsafe run stopped")
+                    scale = scaler.get_scale()
                     scaler.step(optimizer)
                     scaler.update()
+                    # GradScaler skips the optimizer and backs off on overflow.
+                    # A skipped batch still commits its scale, consumption and time.
+                    updated = scaler.get_scale() >= scale
+                    if not updated:
+                        skip_reason = "amp_overflow"
+                if updated:
                     step += 1
                     invocation_steps += 1
                     consecutive = 0
@@ -274,11 +284,13 @@ def train_frequency(cfg, *, mode, max_steps=None, max_seconds=None, budget_file=
                 history.append({"global_step": step, "epoch": sampler.epoch, "cursor": sampler.cursor,
                                 "samples": list(zip(batch["band"], batch["sample_id"])),
                                 "augmentation": batch["augmentation_code"].tolist(),
-                                "loss_db2": float(loss.detach()) if updated else None,
-                                "skip_reason": details["skip_reason"], "training_seconds": elapsed})
+                                "loss_db2": float(loss.detach()) if loss is not None else None,
+                                "optimizer_updated": updated,
+                                "skip_reason": skip_reason, "training_seconds": elapsed})
                 epoch_complete = not len(sampler)
                 if epoch_complete:
-                    if any(item["loss_db2"] is not None for item in history[-len(sampler.base):]):
+                    if any(item.get("optimizer_updated", item["loss_db2"] is not None)
+                           for item in history[-len(sampler.base):]):
                         scheduler.step()
                         sampler.next_epoch()
                     else:

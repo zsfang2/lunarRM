@@ -106,7 +106,7 @@ task12通过Humanize技能的`ask-codex.sh`独立分析路由执行；
 训练恢复与独立推理的要求不同：正常CPU连续3步与1+2步的模型、优化器、调度器、scaler、RNG、
 已消费采样游标完全一致；中断评价/正式best发布能在不新增更新的情况下完成待处理事务。
 不确定的checkpoint到账本事务会安全拒绝。源身份不匹配同样拒绝精确训练恢复：Round6保存
-状态与当前六个运行源文件不同，因此当前代码不能继续其优化，但可独立加载其统计/权重推理。
+状态在Round9核验时已与六个运行源文件不同，因此当前代码不能继续其优化，但可独立加载其统计/权重推理。
 不能删除账本或绕过身份校验。可移植的同版本新运行恢复命令见根README。
 
 ## 命令、退出码与证据索引
@@ -125,12 +125,20 @@ task12通过Humanize技能的`ask-codex.sh`独立分析路由执行；
 | 历史独立进程/最终整合 | 均0，400项检查 | `round9_task12/regression_commands.json`、`task12_execution.json`、`consolidation_checks.json` |
 | 完整作者回归 | 0，133 passed，92.91s | `round8_final_tests.log` |
 | 独立受限回归 | 1，131 passed / 2 failed，153.45s | `round-8-review-tests.log` |
+| Round10审查修复后完整回归 | 0，140 passed，110.57s | `round10_final_tests.log` |
 
 完整测试命令为`LUNAR_TEST_DATA_ROOT="$LUNAR_DATA_ROOT" python -B -m pytest -q -s tests`。
 两项受限失败为`test_workers_resume_consumed_not_prefetched`和`test_epoch_shared_with_spawn_worker`，
 均在共享socket创建时PermissionError后超时；作者在允许该资源的环境通过全部133项。
 最终分析复用该源码版本的完整日志，没有把复用说成新一次执行。Round9只补文档，运行源码保持
 `c650867`；旧/新数据、损失、覆盖、模型、恢复、预测和诊断测试映射在`round9_task12/test_contracts.json`。
+
+Round10原生Code Review随后发现并修复AMP普通溢出、旧GradScaler API兼容和监督评价身份检查。
+本轮新增7个回归并在lunar宿主完成全部140项；真实CUDA FP16合成卷积产生20dB有限残差，
+六次溢出跳步后两次有效更新，提交首次skip后的恢复与连续执行状态一致；跳步计消费/时间而不计
+优化步，原无进展/预算停机守卫保持。缺少新版API通过模拟验证legacy回退，没有安装旧版PyTorch；
+两个deprecation warning来自该模拟。替换临时PL/mask拒绝有监督评价，无标签预测仍禁止访问标签。
+全部新增优化仅用临时合成fixture；91个真实训练/预测产物与94项原材料保护检查保持。
 
 没有执行正式B/C长训练、A训练、隐藏测试、全量模型验证、全模板模型预测、push或比赛上传。
 这些是原计划边界；没有将必须交付的功能延期到后续审查。原生实施审查、Code Review/fix及Finalize
