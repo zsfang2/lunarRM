@@ -6,6 +6,9 @@ import torch
 
 from training.metrics import BandMetrics
 from data.features import fspl_db, BAND_FREQUENCIES_HZ
+from models.network import forward_batch
+from torch.utils.data import default_collate
+from training.prediction import full_precision
 
 
 class GroupedMetrics:
@@ -78,9 +81,8 @@ def render_examples(model, dataset, identities, directory, device="cpu"):
     model.to(device).eval()
     for ordinal, index in enumerate(indices):
         item = dataset[index]
-        baseline = item.get("baseline_db")
-        pred = model(item["features"][None].to(device),
-                     baseline[None].to(device) if baseline is not None else None)[0, 0].cpu().numpy()
+        with full_precision(), torch.autocast(torch.device(device).type, enabled=False):
+            pred = forward_batch(model, default_collate([item]), device=device)[0, 0].cpu().numpy()
         if not np.isfinite(pred).all():
             raise ValueError("non-finite example prediction")
         dem, gt = item["raw_dem_m"][0].numpy(), item["target_db"][0].numpy()
@@ -90,12 +92,13 @@ def render_examples(model, dataset, identities, directory, device="cpu"):
         stem = directory / f"example-{ordinal:03d}"
         # Fixed physical display ranges make panels comparable across models.
         fig, axes = plt.subplots(2, 3, figsize=(12, 7), constrained_layout=True)
-        panels = [(dem, "DEM / Tx (m)", 0, 496), (gt, "GT (dB)", 20, 228),
+        panels = [(dem, "DEM / Tx (m)", 0, 496), (np.where(mask, gt, np.nan), "Valid GT (dB)", 20, 228),
                   (pred, "Prediction (dB)", 20, 228), (mask, "Valid mask", 0, 1),
                   (error, "Valid absolute error (dB)", 0, 50), (physics, "FSPL (dB)", 20, 228)]
         try:
             for ax, (values, title, low, high) in zip(axes.flat, panels):
-                im = ax.imshow(values, vmin=low, vmax=high, origin="upper")
+                cmap = plt.get_cmap("viridis").with_extremes(bad="#d0d0d0")
+                im = ax.imshow(np.ma.masked_invalid(values), vmin=low, vmax=high, origin="upper", cmap=cmap)
                 ax.set_title(title)
                 fig.colorbar(im, ax=ax)
             axes[0, 0].scatter([item["tx_col"]], [item["tx_row"]], marker="x", color="red")

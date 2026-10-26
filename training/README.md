@@ -155,3 +155,43 @@ CSV完成后独占发布。映射校验逐图读取，导出最多缓存四张�
 预测图无mask地包含全部65536个像素；这些完整图并不表示隐藏test成绩。
 固定val的20行乱序小模板属于功能集成检查，既有800000行审计属于公开格式检查，
 两者都不代表比赛提交或排名。正式模型应替换为自己完整训练得到的checkpoint。
+
+## 固定配对诊断与推理计时
+
+`training.diagnostics`读取B/C已完成的预测manifest及其中引用的checkpoint。
+固定公开val身份为`00016_00`和`00124_00`，均含两频；在诊断路径中才附加GT/mask，
+校验样本、输入、归一化和权重身份。先按上述预测命令生成两份map目录，例如：
+
+```bash
+python predict.py --checkpoint runs/geometry_residual_smoke/last.pt \
+  --data-root /path/to/dataset --split val --device cuda:0 \
+  --sample-ids 00016_00 00124_00 --output-dir reports/frequency_film/maps_b
+
+# maps_c使用上节的C预测命令生成。小模板应只包含这两个身份和两频。
+python -m training.diagnostics \
+  --manifest-b reports/frequency_film/maps_b/manifest.json \
+  --manifest-c reports/frequency_film/maps_c/manifest.json \
+  --data-root /path/to/dataset --device cuda:0 --threads 1 \
+  --warmups 5 --repeats 20 --template /path/to/small_template.csv \
+  --output-dir reports/frequency_film/paired_diagnostics
+```
+
+每身份输出16面板图及固定Tx行剖面：双频GT/B/C预测、有效mask、绝对误差、
+5775−415 MHz预测差、只在mask交集的GT差和交集mask。GT/误差无效区灰色，
+剖面线在无效处断开并标灰背景；差值剖面也只用交集。预测差完整图有明确标题。
+路径损耗、绝对误差、频差各自的色标由两个固定身份的全部可比较值统一确定，
+跨方法/频段共享，保存于`report.json`；未对数组数值做显示范围裁剪。
+`sample-*.npz`保存绘图数值、mask、身份、Tx行/列和所有剖面，PNG只负责展示。
+
+计时始终batch1、eval/inference_mode、FP32、AMP和TF32关闭，CUDA在计时前后同步。
+每个方法的四个身份/频段组合分别预热5次、计时20次，保存每次毫秒数及median/p95。
+`network`只计已驻留device的features/baseline/frequency到网络device输出；
+`raw_to_cpu`从内存中的原始DEM/Tx开始，每次重新计算几何、冻结归一化和FSPL，
+再搬运到device、前向并将完整图搬回CPU。后者包含CPU特征开销及双向搬运，
+不包含磁盘读取、模型加载、绘图、保存或CSV。报告分别列出这些I/O阶段的墙钟秒数，
+读取可能命中操作系统缓存，不称为冷盘性能；CSV时间包含导出校验和I/O。
+`--template`可省略，届时明确记录CSV未测。小于5/20的显式计数会标未满足建议样本数。
+
+纯模型`B-state_dict.pt`/`C-state_dict.pt`实际序列化测字节数；原训练checkpoint大小另列，
+不以含Adam状态的文件冒充纯权重大小。汇总延迟把四个固定组合等权合并为每边界80次测量。
+已有目录拒绝覆盖，所有诊断输出必须在data-root外；诊断没有优化器调用。

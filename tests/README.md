@@ -36,6 +36,14 @@ unsafe paths, overlapping outputs, invalid selections and unavailable test input
 Non-finite network output cannot publish a manifest; FP32/TF32 settings are restored
 even on failure. Standalone export produces the same CSV without loading a model.
 
+`test_frequency_diagnostics.py` uses asymmetric coordinates and partially/disjoint
+masks to check GT, error and paired-difference masking, fixed Tx-row profiles and
+identity/axis rejection. Its timed-event trace verifies that network timing excludes
+preparation/transfers while every raw-input timing recomputes geometry/normalization
+and includes transfers and the CPU result. Frozen prepared inputs match the Dataset;
+actual serialized pure weights are distinguished from optimizer checkpoints. The
+legacy renderer regression requires the shared adapter's explicit frequency input.
+
 Strict-loss cases distinguish per-band pixel weighting from pooled/per-sample
 averages, preserve gradients with invalid NaN/Inf values, skip missing bands and
 retain the legacy loss scale. Metrics are checked against independent float64
