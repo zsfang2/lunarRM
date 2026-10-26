@@ -16,7 +16,7 @@ from data.loader import dataset_from_config
 from training.evaluation import evaluate_model
 from training.losses import masked_band_loss
 from training.metrics import selection_score
-from models.network import build_model
+from models.network import build_model, forward_batch
 from training.provenance import code_identity
 from data.sampling import BalancedBatchSampler
 
@@ -28,6 +28,8 @@ def train(cfg, *, until_epoch=None):
     Exact replay is tested on CPU with one thread; GPU replay is not guaranteed.
     """
     cfg = resolve_config(overrides=cfg.to_dict())
+    if cfg.model == "frequency_unet":
+        raise ValueError("frequency profiles require the budgeted training loop; legacy epoch training is disabled")
     validate_runtime(cfg, for_training=True)
     if cfg.model == "fspl":
         raise ValueError("fspl has no trainable parameters; use evaluation")
@@ -101,7 +103,7 @@ def train(cfg, *, until_epoch=None):
                 optimizer.zero_grad(set_to_none=True)
                 tensors = {k: v.to(cfg.device) for k, v in batch.items() if isinstance(v, torch.Tensor)}
                 with torch.autocast(device_type=torch.device(cfg.device).type, enabled=cfg.amp):
-                    pred = model(tensors["features"], tensors.get("baseline_db"))
+                    pred = forward_batch(model, tensors)
                 result = masked_band_loss(pred, tensors["training_target_db"], tensors["valid_mask"], batch["band"],
                                           kind=cfg.loss, geometric_los=tensors.get("geometric_los"), nlos_alpha=cfg.nlos_alpha)
                 skipped += result["skipped_items"]

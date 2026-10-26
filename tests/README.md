@@ -21,4 +21,9 @@ tests compare distance/Hz formulas, legacy calls and signed 1 dB output composit
 The tests also exercise persistent spawned workers; restricted environments
 must permit local process-sharing sockets for that test to run.
 
-Model/training/export checks will be added alongside those implementations.
+Model tests cover common initialization, identity FiLM, mixed-frequency/batch-1
+256² output, conditional sensitivity and projection-then-MLP gradients using
+synthetic tensors. Factory tests run all three models on label-free fixtures,
+exercise ablations and reject unsafe legacy training dispatch. Audit tests keep
+required checks as failures when Dataset construction fails. Training/export
+checks will be added alongside those implementations.

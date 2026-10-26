@@ -43,7 +43,8 @@ log_distance 为自然对数 ln(d/1m)，距离下限 0.001 m；不对发布数�
 有效位置的非有限标签报错，无效区允许 NaN/Inf，损失层必须先选有效像素再运算。
 
 这些原始视图通过 [normalization.py](normalization.py) 的 `NormalizedDataset` 接入冻结
-归一化及七通道拼接。新模型工厂和训练入口尚在后续实施中；旧 `LunarDataset` 及其入口保持兼容。
+归一化及七通道拼接。`dataset_from_config`已为新模型选择该适配，`input_only=True`支持
+无标签视图，并接受从checkpoint重建的`normalization`对象。旧 `LunarDataset` 及其入口保持兼容。
 数据与几何检查见 [tests/README.md](../tests/README.md)。
 
 ## 冻结训练归一化
@@ -63,7 +64,9 @@ stdout记录统计文件身份、样本数与预处理耗时；stderr显示进�
 ln距离减训练均值并除以标准差；除H外不裁剪。精确零尺度替换为1并在artifact记录。
 第七通道广播ln(f_hz/1e9)。输出`features`为float32，`raw_geometry`保留原值。
 artifact包含版本、算法、单位/顺序、天线/网格/距离下限、训练输入身份、样本清单、像素计数、
-统计及策略；应用时拒绝重复归一化、物理配置不符及训练身份变化。
+统计及策略；应用时拒绝重复归一化和物理配置不符。包装Dataset时验证当前磁盘输入身份，
+`validate_inputs()`供训练/恢复启动边界复核，`set_epoch()`也会复核；不依赖旧Dataset的身份快照。
+不会在每个像素/样本处重复哈希全索引；数据根在运行期间仍须保持只读。
 
 ```python
 from data.loader import LunarInputDataset, LunarGeometryDataset

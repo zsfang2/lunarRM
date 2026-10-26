@@ -307,7 +307,18 @@ class LunarGeometryDataset(LunarInputDataset):
         return {"target_db": target, "training_target_db": target.copy(), "valid_mask": mask}
 
 
-def dataset_from_config(cfg, split, *, augment=False, need_los=False):
+def dataset_from_config(cfg, split, *, augment=False, need_los=False, input_only=False, normalization=None):
+    if cfg.model == "frequency_unet":
+        from data.normalization import FrozenNormalization, NormalizedDataset
+        if need_los:
+            raise ValueError("frequency models do not use profile/LoS inputs")
+        norm = normalization if normalization is not None else FrozenNormalization.from_file(cfg.normalization_file)
+        raw_type = LunarInputDataset if input_only else LunarGeometryDataset
+        raw = raw_type(cfg.data_root, split, bands=cfg.bands, augment=augment, seed=cfg.seed)
+        return NormalizedDataset(raw, norm, geometry_enabled=cfg.geometry_enabled,
+                                 frequency_channel=cfg.frequency_channel)
+    if input_only:
+        raise ValueError("legacy supervised profiles do not expose an input-only factory")
     return LunarDataset(cfg.data_root, split=split, bands=cfg.bands, features=cfg.features,
                         augment=augment, seed=cfg.seed, target_mode=cfg.target_mode,
                         need_los=need_los or cfg.nlos_alpha > 0,

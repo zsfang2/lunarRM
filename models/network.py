@@ -109,7 +109,23 @@ class RadioMapModel(nn.Module):
 
 
 def build_model(cfg):
+    if cfg.model == "frequency_unet":
+        from models.frequency_unet import FrequencyUNet
+        return FrequencyUNet(cfg)
     return RadioMapModel(cfg)
+
+
+def forward_batch(model, batch, *, device=None):
+    """One forward interface for training, evaluation and label-free prediction."""
+    features = batch["features"]
+    baseline = batch.get("baseline_db")
+    if device is not None:
+        features = features.to(device)
+        baseline = baseline.to(device) if baseline is not None else None
+    if getattr(model, "model_kind", None) == "frequency_unet":
+        frequency = batch.get("frequency_hz")
+        return model(features, baseline, frequency)
+    return model(features, baseline)
 
 
 def parameter_report(model):

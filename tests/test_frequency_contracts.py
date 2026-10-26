@@ -8,6 +8,16 @@ from data.transforms import spatial_transform
 from data.features import fspl_from_distance, fspl_db
 from models.network import compose_pathloss_db
 import torch
+from training.config import resolve_config
+from models.network import build_model, forward_batch
+
+
+@pytest.fixture(autouse=True)
+def single_torch_thread():
+    before = torch.get_num_threads()
+    torch.set_num_threads(1)
+    yield
+    torch.set_num_threads(before)
 
 
 @pytest.mark.parametrize("code", range(8))
@@ -104,3 +114,85 @@ def test_fspl_minimum_and_signed_output():
         compose_pathloss_db(residual, base.reshape(3))
     with pytest.raises(ValueError, match="finite"):
         compose_pathloss_db(torch.full_like(base, torch.nan), base)
+
+
+def test_frequency_common_initialization_identity_and_shapes():
+    b = build_model(resolve_config(experiment="geometry_residual"))
+    c = build_model(resolve_config(experiment="frequency_film"))
+    bp, cp = dict(b.named_parameters()), dict(c.named_parameters())
+    assert set(bp) < set(cp)
+    assert all(name.startswith(("frequency_mlp.", "film_projections.")) for name in set(cp)-set(bp))
+    for name in bp:
+        assert torch.equal(bp[name], cp[name]), name
+    b.eval(); c.eval()
+    with torch.inference_mode():
+        for batch in (1, 2):
+            x = torch.randn(batch, 7, 256, 256)
+            baseline = torch.full((batch,1,256,256), 80.)
+            frequency = torch.tensor([415e6,5775e6][:batch])
+            pred_b = b(x, baseline, frequency)
+            pred_c = c(x, baseline, frequency)
+            assert pred_c.shape == (batch,1,256,256)
+            torch.testing.assert_close(pred_b, pred_c, atol=0, rtol=0)
+    assert sum(p.numel() for p in c.parameters()) > sum(p.numel() for p in b.parameters())
+
+
+def test_film_gradients_then_conditional_sensitivity():
+    model = build_model(resolve_config(experiment="frequency_film"))
+    x = torch.randn(2,7,32,32)
+    baseline = torch.full((2,1,32,32), 80.)
+    frequency = torch.tensor([415e6,5775e6])
+    loss = model(x, baseline, frequency).square().mean()
+    loss.backward()
+    assert any(p.grad is not None and torch.count_nonzero(p.grad) for p in model.film_projections.parameters())
+    assert all(p.grad is not None and torch.count_nonzero(p.grad) == 0 for p in model.frequency_mlp.parameters())
+    optimizer = torch.optim.SGD(model.parameters(), lr=1e-4)
+    optimizer.step(); optimizer.zero_grad(set_to_none=True)
+    model(x, baseline, frequency).square().mean().backward()
+    assert any(p.grad is not None and torch.count_nonzero(p.grad) for p in model.frequency_mlp.parameters())
+    model.eval()
+    with torch.no_grad():
+        for projection in model.film_projections.values():
+            projection.weight.fill_(.1)
+        fixed = x[:1].expand(2,-1,-1,-1)
+        output = model.residual_db(fixed, frequency)
+        assert not torch.allclose(output[0], output[1], atol=1e-6, rtol=0)
+
+
+def test_frequency_ablation_signed_head_and_forward_adapter():
+    cfg = resolve_config(experiment="geometry_fspl_only")
+    model = build_model(cfg)
+    x = torch.randn(1,7,32,32).repeat(2,1,1,1)
+    x[0,6] = np.log(415e6/1e9); x[1,6] = np.log(5775e6/1e9)
+    freq = torch.tensor([415e6,5775e6])
+    with torch.no_grad():
+        residual = model.residual_db(x, freq)
+        torch.testing.assert_close(residual[0], residual[1], atol=0, rtol=0)
+        model.backbone.head.weight.zero_(); model.backbone.head.bias.fill_(-5)
+        baseline = torch.full((2,1,32,32), 80.)
+        batch = {"features": x, "baseline_db": baseline, "frequency_hz": freq}
+        torch.testing.assert_close(forward_batch(model, batch), baseline-5, atol=0, rtol=0)
+    direct = build_model(resolve_config(experiment="geometry_residual", overrides={"use_fspl": False}))
+    with torch.no_grad():
+        direct.backbone.head.weight.zero_(); direct.backbone.head.bias.fill_(-5)
+        assert torch.all(direct(x, None, freq) == -5)
+
+
+def test_frequency_config_parity_controls_and_rejections():
+    b = resolve_config(experiment="geometry_residual").to_dict()
+    c = resolve_config(experiment="frequency_film").to_dict()
+    assert {k for k in b if b[k] != c[k]} == {"experiment", "output_dir", "film_enabled"}
+    assert b["features"] == ["H","tx","dx","dy","dz","log_distance","log_frequency"]
+    no_geo = resolve_config(experiment="frequency_film", overrides={"geometry_enabled": False})
+    assert no_geo.features == ("H", "tx", "log_frequency")
+    assert build_model(no_geo).backbone.enc1.block[0].in_channels == 3
+    for changes in ({"film_layers": ["bad"]}, {"condition_dim": 0}, {"width": 16},
+                    {"features": ["tx", "H"]}, {"normalization_file": None},
+                    {"ignored_typo": True}, {"loss": "mae"}, {"bands": ["415"]}):
+        with pytest.raises(ValueError):
+            resolve_config(experiment="frequency_film", overrides=changes)
+    with pytest.raises(ValueError):
+        resolve_config(experiment="geometry_fspl_only", overrides={"film_enabled": True})
+    with pytest.raises(ValueError):
+        resolve_config(experiment="tiny_unet", overrides={"features": ["H", "tx", "log_frequency"]})
+    assert "film_enabled" not in resolve_config(experiment="tiny_unet").to_dict()

@@ -21,7 +21,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config")
     parser.add_argument("--experiment")
-    for key in ("data-root", "output-dir", "resume", "loss", "cache-dir"):
+    for key in ("data-root", "output-dir", "resume", "loss", "cache-dir", "normalization-file"):
         parser.add_argument(f"--{key}")
     device = parser.add_mutually_exclusive_group()
     device.add_argument("--device")
@@ -33,10 +33,10 @@ def main(argv=None):
     parser.add_argument("--amp", action="store_true", default=None)
     parser.add_argument("--threads", type=int, default=1)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--execute", action="store_true", help=argparse.SUPPRESS)
+    mode.add_argument("--execute", action="store_true", help="explicitly request training")
     mode.add_argument("--dry-run", action="store_true", help="validate only; do not train")
     args = vars(parser.parse_args(argv))
-    args.pop("execute")
+    explicit_execute = args.pop("execute")
     threads = args.pop("threads")
     execute = not args.pop("dry_run")
     path, experiment = args.pop("config"), args.pop("experiment")
@@ -52,6 +52,13 @@ def main(argv=None):
         values = read_checkpoint(args["resume"])["config"].copy() if args["resume"] and not path else {}
         values.update({k: v for k, v in args.items() if v is not None})
         cfg = resolve_config(path, experiment=experiment, overrides=values)
+        if cfg.model == "frequency_unet":
+            if explicit_execute and execute:
+                raise ValueError("frequency budgeted training is not yet available; configuration checks only")
+            from models.network import build_model, parameter_report
+            print(json.dumps({"training_started": False, "mode": "check", "config": cfg.to_dict(),
+                              "model": parameter_report(build_model(cfg))}, indent=2))
+            return
         validate_runtime(cfg, for_training=True)
         if cfg.batch_size % len(cfg.bands):
             raise ValueError("batch_size must be divisible by band count")

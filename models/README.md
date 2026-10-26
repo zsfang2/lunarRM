@@ -16,8 +16,19 @@
 [presets.py](presets.py) 定义模型所需特征和输出方式。
 
 `network.compose_pathloss_db` 提供新频率模型的输出契约：`FSPL + signed_residual_db`，
-每网络单位为1dB，不使用ReLU或裁剪；关闭FSPL时直接输出dB。目前该函数和数据适配已实现，
-新共享主干/FiLM及实验工厂尚待接入。现有模型仍使用上述208倍输出定义，不改变旧权重含义。
+每网络单位为1dB，不使用ReLU或裁剪；关闭FSPL时直接输出dB。
+[frequency_unet.py](frequency_unet.py) 已接入共享普通U-Net与可选FiLM，
+编码器32/64/128/256/512、解码器256/128/64/32，使用原ConvBlock/UpBlock与GroupNorm。
+FiLM在所选block的最后一个归一化层后、SiLU前调制；默认bottleneck、decoder_256、decoder_128，
+32维MLP输入ln(f_hz/1e9)，gamma/beta投影零初始化。共有权重先在相同seed的局部随机状态下创建，
+之后才创建C专有MLP和投影，B/C共有参数逐值相同。
+
+新配置为`geometry_residual`、`frequency_film`、`geometry_fspl_only`。最后一种仍保留可训练
+几何残差，关闭频率通道与FiLM，最终频段差只来自FSPL；不是纯FSPL无网络模型。
+`geometry_enabled=false`使用H/tx/log_frequency三通道并保存不同签名，`use_fspl=false`改为直接dB头。
+`models.network.forward_batch`统一传入显式Hz及可选baseline。当前这些模型可前向/反向，
+受预算训练与新checkpoint仍待接入，默认只做配置检查。详见[频率模型](../docs/frequency_model.md)。
+现有旧模型仍使用上述208倍输出定义，不改变旧权重含义。
 
 ## 可选对照
 

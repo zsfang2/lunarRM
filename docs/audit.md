@@ -2,6 +2,10 @@
 
 审计日期：2026-10-26。本轮完成 [计划](plan.md) 的实施前审计，由 Humanize 的分析任务执行，主代理整合证据并提交本轮结果。检查范围为数据契约、原版依赖和材料保护；模型实施按后续轮次推进。
 
+后续实施更新：已提供可复现`python -B -m training.audit`入口，并完成B/C数据、归一化和模型基础；
+命令及当前边界见[frequency_model.md](frequency_model.md)。下文保留实施前Round 0的审计快照和证据，
+其中“尚未实现”仅描述当轮状态。A真实训练仍因前置不足而未执行。
+
 以下用 `$PROJECT_ROOT`、`$DATA_ROOT`、`$BASELINE_ROOT`、`$PYTHON` 分别代表当前工程、发布数据、用户指定的 RadioLunaDiff 原仓库、lunar 环境解释器。路径可替换；`DATA:` / `BASELINE:` 后均为相应根目录下的相对源文件名。完整真实路径仅在忽略目录的 JSON 中。审计依据本地实际材料，无网络查询。
 
 **结论与实施状态**

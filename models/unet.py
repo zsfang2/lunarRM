@@ -18,8 +18,14 @@ class ConvBlock(nn.Module):
             nn.SiLU(inplace=True),
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.block(x)
+    def forward(self, x: torch.Tensor, modulation=None) -> torch.Tensor:
+        if modulation is None:
+            return self.block(x)
+        # Modulate after the final GroupNorm, immediately before its activation.
+        for layer in self.block[:-1]:
+            x = layer(x)
+        gamma, beta = modulation
+        return self.block[-1]((1 + gamma) * x + beta)
 
 
 class UpBlock(nn.Module):
@@ -27,9 +33,9 @@ class UpBlock(nn.Module):
         super().__init__()
         self.conv = ConvBlock(in_channels + skip_channels, out_channels)
 
-    def forward(self, x: torch.Tensor, skip: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, skip: torch.Tensor, modulation=None) -> torch.Tensor:
         x = F.interpolate(x, size=skip.shape[-2:], mode="bilinear", align_corners=False)
-        return self.conv(torch.cat((x, skip), dim=1))
+        return self.conv(torch.cat((x, skip), dim=1), modulation)
 
 
 class LunarUNet(nn.Module):
@@ -61,4 +67,3 @@ class LunarUNet(nn.Module):
         x = self.up2(x, e2)
         x = self.up1(x, e1)
         return self.head(x)
-

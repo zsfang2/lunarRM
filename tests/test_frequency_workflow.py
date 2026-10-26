@@ -391,3 +391,77 @@ def test_normalized_augmentation_and_unclipped_geometry(data_root, monkeypatch):
     distance = np.sqrt((cc-c)**2 + (rr-r)**2 + (dem-dem[r,c]-2)**2)
     reference = 20*np.log10(4*np.pi*distance*sample["frequency_hz"]/299792458.)
     np.testing.assert_allclose(sample["baseline_db"][0], reference, rtol=0, atol=1e-4)
+
+
+def test_reused_dataset_revalidates_live_inputs(data_root):
+    raw = LunarInputDataset(data_root)
+    norm = fit_normalization(raw)
+    attached = NormalizedDataset(raw, norm)
+    changed = np.load(data_root / "train_hm.npy", mmap_mode="r+")
+    changed[:] *= 2
+    changed.flush()
+    with pytest.raises(ValueError, match="identity"):
+        NormalizedDataset(raw, norm)
+    with pytest.raises(ValueError, match="identity"):
+        attached.validate_inputs()
+
+
+def test_frequency_factories_label_free_forward_and_controls(data_root, tmp_path):
+    from data.loader import dataset_from_config
+    from training.config import resolve_config
+    from models.network import build_model, forward_batch
+    norm = fit_normalization(LunarInputDataset(data_root))
+    path = tmp_path / "norm.json"
+    norm.save(path)
+    before = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        for name in ("geometry_residual", "frequency_film", "geometry_fspl_only"):
+            cfg = resolve_config(experiment=name, overrides={"data_root": str(data_root),
+                "normalization_file": str(path), "device": "cpu"})
+            inputs = dataset_from_config(cfg, "test", input_only=True)
+            assert not inputs.has_supervision
+            batch = next(iter(torch.utils.data.DataLoader(inputs, batch_size=2)))
+            assert "target_db" not in batch and batch["features"].shape == (2,7,256,256)
+            model = build_model(cfg).eval()
+            with torch.inference_mode():
+                pred = forward_batch(model, batch, device="cpu")
+            assert pred.shape == (2,1,256,256) and torch.isfinite(pred).all()
+            if name == "geometry_fspl_only":
+                assert not torch.count_nonzero(batch["features"][:,6])
+        cfg = resolve_config(experiment="frequency_film", overrides={"data_root": str(data_root),
+            "normalization_file": str(path), "geometry_enabled": False, "device": "cpu"})
+        assert dataset_from_config(cfg, "val")[0]["features"].shape == (3,256,256)
+    finally:
+        torch.set_num_threads(before)
+
+
+def test_frequency_dry_run_without_cuda_data_or_run_writes(tmp_path, monkeypatch, capsys):
+    from train import main
+    output = tmp_path / "must_not_exist"
+    def forbidden():
+        raise AssertionError("schema check must not probe training CUDA")
+    monkeypatch.setattr(torch.cuda, "is_available", forbidden)
+    main(["--experiment", "frequency_film", "--device", "cuda:999", "--dry-run",
+          "--data-root", str(tmp_path / "absent_data"), "--normalization-file", str(tmp_path / "absent_stats"),
+          "--output-dir", str(output)])
+    report = json.loads(capsys.readouterr().out)
+    assert report["training_started"] is False and report["model"]["parameters"] > 0
+    assert not output.exists()
+
+
+def test_audit_required_failures_are_not_skipped(data_root, tmp_path, tmp_path_factory, monkeypatch):
+    import training.audit as audit
+    def failed_dataset(*args, **kwargs):
+        raise ValueError("forced project construction failure")
+    monkeypatch.setattr(audit, "LunarGeometryDataset", failed_dataset)
+    report = audit.run_audit(data_root, tmp_path / "missing_baseline")
+    assert not report["passed"]
+    checks = {entry["name"]: entry for entry in report["checks"]}
+    for split in ("train", "val"):
+        assert not checks[f"project/{split}"]["pass"]
+        assert not checks[f"official_parity/{split}"]["pass"]
+    output = tmp_path_factory.mktemp("audit_reports") / "audit_failure.json"
+    assert audit.main(["--data-root", str(data_root), "--baseline-root", str(tmp_path / "absent"),
+                       "--output", str(output)]) == 1
+    assert json.loads(output.read_text())["passed"] is False

@@ -110,6 +110,7 @@ class FrozenNormalization:
     def validate_dataset(self, dataset):
         if isinstance(dataset, NormalizedDataset):
             raise ValueError("dataset is already normalized")
+        dataset.store.validate_input_identity()
         if dataset.geometry_config != self._data["geometry_config"]:
             raise ValueError("dataset geometry does not match normalization")
         if dataset.metadata.get("heightmap_range_m") != self._data["height_range_m"]:
@@ -150,12 +151,15 @@ class FrozenNormalization:
 class NormalizedDataset(Dataset):
     """Apply the same frozen input contract to training, validation or prediction."""
 
-    def __init__(self, raw_dataset, normalization):
+    def __init__(self, raw_dataset, normalization, *, geometry_enabled=True, frequency_channel=True):
         if not isinstance(normalization, FrozenNormalization):
             raise ValueError("a validated FrozenNormalization is required")
         normalization.validate_dataset(raw_dataset)
         self.raw_dataset, self.normalization = raw_dataset, normalization
-        self.feature_names = FEATURE_NAMES
+        if type(geometry_enabled) is not bool or type(frequency_channel) is not bool:
+            raise ValueError("geometry/frequency switches must be boolean")
+        self.geometry_enabled, self.frequency_channel = geometry_enabled, frequency_channel
+        self.feature_names = FEATURE_NAMES if geometry_enabled else ("H", "tx", "log_frequency")
         for key in ("rows", "bands", "split", "augment", "root", "seed", "has_supervision", "input_identity"):
             setattr(self, key, getattr(raw_dataset, key))
         if self.has_supervision:
@@ -165,10 +169,20 @@ class NormalizedDataset(Dataset):
         return len(self.raw_dataset)
 
     def set_epoch(self, epoch):
+        self.validate_inputs()
         self.raw_dataset.set_epoch(epoch)
 
+    def validate_inputs(self):
+        """Call at training/resume boundaries before allocating a run."""
+        self.normalization.validate_dataset(self.raw_dataset)
+
     def __getitem__(self, index):
-        return self.normalization.apply(self.raw_dataset[index])
+        sample = self.normalization.apply(self.raw_dataset[index])
+        if not self.geometry_enabled:
+            sample["features"] = sample["features"][[0, 1, 6]]
+        if not self.frequency_channel:
+            sample["features"][-1].zero_()
+        return sample
 
 
 def fit_normalization(dataset, *, progress=False):

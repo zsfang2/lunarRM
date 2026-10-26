@@ -11,6 +11,9 @@ GEOMETRY_FEATURES = PHYSICS_FEATURES + (
 )
 FULL_FEATURES = GEOMETRY_FEATURES + ("los", "fresnel")
 FEATURES = frozenset(FULL_FEATURES)
+FREQUENCY_FEATURES = ("H", "tx", "dx", "dy", "dz", "log_distance", "log_frequency")
+FILM_LAYERS = ("bottleneck", "decoder_256", "decoder_128")
+FREQUENCY_EXPERIMENTS = ("geometry_residual", "frequency_film", "geometry_fspl_only")
 
 
 @dataclass(frozen=True)
@@ -41,6 +44,8 @@ _profiles["physics_unet_alpha0"] = _profiles["physics_unet"]
 _profiles["physics_unet_alpha01"] = replace(_profiles["physics_unet"], nlos_alpha=0.1)
 _profiles["physics_unet_alpha05"] = replace(_profiles["physics_unet"], nlos_alpha=0.5)
 _profiles["physics_unet_direct"] = replace(_profiles["physics_unet"], head="direct")
+for _name in FREQUENCY_EXPERIMENTS:
+    _profiles[_name] = Experiment("frequency_unet", "residual", FREQUENCY_FEATURES, loss="mse")
 EXPERIMENTS = MappingProxyType(_profiles)
 
 # Compatibility for saved configurations from earlier repository versions.

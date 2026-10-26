@@ -4,6 +4,7 @@ import torch
 from torch.utils.data import DataLoader, Subset
 from tqdm import tqdm
 from training.metrics import BandMetrics
+from models.network import forward_batch
 
 
 def evaluation_indices(dataset, max_per_band=None):
@@ -39,9 +40,7 @@ def evaluate_model(model, dataset, *, batch_size=16, device="cpu", num_workers=0
         with torch.inference_mode(), tqdm(loader, desc=progress_desc, unit="batch",
                                           dynamic_ncols=True, disable=None) as progress:
             for batch in progress:
-                features = batch["features"].to(device)
-                baseline = batch.get("baseline_db")
-                pred = model(features, baseline.to(device) if baseline is not None else None)
+                pred = forward_batch(model, batch, device=device)
                 metrics.update(pred.cpu(), batch["target_db"], batch["valid_mask"], batch["band"])
                 if diagnostic is not None:
                     if "geometric_los" not in batch:

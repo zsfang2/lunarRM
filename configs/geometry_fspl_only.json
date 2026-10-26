@@ -1,0 +1,10 @@
+{
+  "experiment": "geometry_fspl_only",
+  "normalization_file": "cache/frequency_train_normalization_v1.json",
+  "epochs": 20,
+  "batch_size": 4,
+  "num_workers": 0,
+  "seed": 42,
+  "lr": 0.0003,
+  "weight_decay": 0.0001
+}

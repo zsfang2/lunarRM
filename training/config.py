@@ -14,10 +14,12 @@ from pathlib import Path
 import re
 
 from data.paths import DEFAULT_DATA_ROOT
-from models.presets import EXPERIMENTS, FEATURES, FULL_FEATURES, LEGACY_NAMES
+from models.presets import EXPERIMENTS, FEATURES, FULL_FEATURES, LEGACY_NAMES, FREQUENCY_FEATURES, FILM_LAYERS
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+FREQUENCY_CONFIG_KEYS = ("normalization_file", "film_enabled", "film_layers", "condition_dim",
+                         "geometry_enabled", "frequency_channel", "use_fspl")
 
 
 @dataclass(frozen=True)
@@ -49,11 +51,23 @@ class Config:
     receiver_chunk_size: int = 128
     feature_dtype: str = "float32"
     cache_dir: str | None = None
+    normalization_file: str | None = None
+    film_enabled: bool = False
+    film_layers: tuple[str, ...] = FILM_LAYERS
+    condition_dim: int = 32
+    geometry_enabled: bool = True
+    frequency_channel: bool = True
+    use_fspl: bool = True
 
     def to_dict(self) -> dict:
         result = asdict(self)
         result["features"] = list(self.features)
         result["bands"] = list(self.bands)
+        if self.model == "frequency_unet":
+            result["film_layers"] = list(self.film_layers)
+        else:
+            for key in FREQUENCY_CONFIG_KEYS:
+                result.pop(key)  # Keep legacy checkpoint config dictionaries unchanged.
         return result
 
 
@@ -100,16 +114,31 @@ def resolve_config(config_path=None, *, experiment=None, overrides=None) -> Conf
     if unknown:
         raise ValueError(f"unknown config fields: {sorted(unknown)}")
     profile = EXPERIMENTS[name]
+    frequency_defaults = {}
+    if profile.model == "frequency_unet":
+        frequency_defaults = {"width": 32, "groups": 8, "batch_size": 4, "num_workers": 0,
+                              "normalization_file": "cache/frequency_train_normalization_v1.json",
+                              "film_enabled": name == "frequency_film",
+                              "frequency_channel": name != "geometry_fspl_only"}
+    elif (values.keys() | overrides.keys()) & set(FREQUENCY_CONFIG_KEYS):
+        raise ValueError("frequency controls require a frequency model profile")
     resolved = {**asdict(Config()), **asdict(profile), "experiment": name,
-                "output_dir": f"runs/{name}", **values, **overrides}
-    for key in ("features", "bands"):
+                "output_dir": f"runs/{name}", **frequency_defaults, **values, **overrides}
+    if profile.model == "frequency_unet":
+        feature_order = FREQUENCY_FEATURES if resolved["geometry_enabled"] else ("H", "tx", "log_frequency")
+        if "features" not in values and "features" not in overrides:
+            resolved["features"] = feature_order
+        head = "residual" if resolved["use_fspl"] else "direct"
+        if "head" not in values and "head" not in overrides:
+            resolved["head"] = head
+    for key in ("features", "bands", "film_layers"):
         sequence = resolved[key]
         if not isinstance(sequence, (list, tuple)) or any(not isinstance(x, str) for x in sequence):
             raise ValueError(f"{key} must be a list of strings")
         if len(set(sequence)) != len(sequence):
             raise ValueError(f"{key} contains duplicates")
         resolved[key] = tuple(sequence)
-    for key in ("data_root", "output_dir", "resume", "cache_dir"):
+    for key in ("data_root", "output_dir", "resume", "cache_dir", "normalization_file"):
         if resolved[key] is not None:
             resolved[key] = str(_path(resolved[key], key))
         elif key in ("data_root", "output_dir"):
@@ -125,18 +154,35 @@ def resolve_config(config_path=None, *, experiment=None, overrides=None) -> Conf
         _number(getattr(cfg, key), key)
     if cfg.width % cfg.groups:
         raise ValueError("width must be divisible by GroupNorm groups")
-    if cfg.model != profile.model or cfg.head != profile.head:
+    expected_head = ("residual" if cfg.use_fspl else "direct") if profile.model == "frequency_unet" else profile.head
+    if cfg.model != profile.model or cfg.head != expected_head:
         raise ValueError("model/head must match the registered experiment")
     if cfg.model == "unet" and any((cfg.width * k) % min(8, cfg.width * k)
                                   for k in (1, 2, 4, 8, 16)):
         raise ValueError("width is incompatible with the unet GroupNorm architecture")
-    if set(cfg.features) - FEATURES:
+    if cfg.model == "frequency_unet":
+        for key in ("film_enabled", "geometry_enabled", "frequency_channel", "use_fspl"):
+            if type(getattr(cfg, key)) is not bool:
+                raise ValueError(f"{key} must be boolean")
+        _integer(cfg.condition_dim, "condition_dim", 1)
+        from models.frequency_unet import LAYER_CHANNELS
+        if not cfg.film_layers or set(cfg.film_layers) - LAYER_CHANNELS.keys():
+            raise ValueError("unknown or empty FiLM layer selection")
+        if cfg.width != 32 or cfg.groups != 8:
+            raise ValueError("frequency U-Net requires width=32 and groups=8")
+        if cfg.features != feature_order or cfg.normalization_file is None:
+            raise ValueError("frequency input signature/frozen normalization is required")
+        if name == "geometry_fspl_only" and (cfg.film_enabled or cfg.frequency_channel):
+            raise ValueError("geometry_fspl_only disables all learned frequency conditions")
+        if cfg.bands != ("415", "58") or cfg.loss != "mse" or cfg.target_mode != "raw_db" or cfg.nlos_alpha != 0:
+            raise ValueError("frequency profiles require both bands, raw dB MSE and no NLoS reweighting")
+    elif set(cfg.features) - FEATURES:
         raise ValueError("unknown or forbidden input features (GT/mask must never be inputs)")
     if cfg.model == "fspl" and cfg.features:
         raise ValueError("FSPL baseline has no network input features")
-    if cfg.model != "fspl" and not {"height", "tx", "band"}.issubset(cfg.features):
+    if cfg.model not in ("fspl", "frequency_unet") and not {"height", "tx", "band"}.issubset(cfg.features):
         raise ValueError("network features must include height, tx and band")
-    if cfg.head == "residual" and "fspl" not in cfg.features:
+    if cfg.model != "frequency_unet" and cfg.head == "residual" and "fspl" not in cfg.features:
         raise ValueError("residual experiment requires the fspl input")
     if not cfg.bands or set(cfg.bands) - {"415", "58"}:
         raise ValueError("bands must contain 415 and/or 58, without duplicates")
@@ -203,12 +249,16 @@ def main(argv=None) -> int:
     args.pop("check")
     try:
         cfg = resolve_config(path, experiment=name, overrides={k: v for k, v in args.items() if v is not None})
-        if dry_run:
+        if dry_run and cfg.model != "frequency_unet":
             validate_runtime(cfg, for_training=True)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
+    model_report = {}
+    if cfg.model == "frequency_unet":
+        from models.network import build_model, parameter_report
+        model_report = {"model": parameter_report(build_model(cfg))}
     print(json.dumps({"mode": "dry-run" if dry_run else "check", "training_started": False,
-                      "config": cfg.to_dict()}, indent=2, allow_nan=False))
+                      "config": cfg.to_dict(), **model_report}, indent=2, allow_nan=False))
     return 0
 
 
