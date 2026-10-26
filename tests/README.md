@@ -27,3 +27,10 @@ synthetic tensors. Factory tests run all three models on label-free fixtures,
 exercise ablations and reject unsafe legacy training dispatch. Audit tests keep
 required checks as failures when Dataset construction fails. Training/export
 checks will be added alongside those implementations.
+
+Strict-loss cases distinguish per-band pixel weighting from pooled/per-sample
+averages, preserve gradients with invalid NaN/Inf values, skip missing bands and
+retain the legacy loss scale. Metrics are checked against independent float64
+NumPy on identical predictions partitioned into different batches. Frozen official
+coverage tests reject missing/duplicate identities and synthetic/subset best
+selection. D4 fixtures use asymmetric targets and check both target tensors.

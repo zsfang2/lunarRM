@@ -42,7 +42,9 @@ def data_root(tmp_path):
         if split == "test":
             continue
         for band in ("415", "58"):
-            pl = np.full((2, 256, 256), 145 if band == "415" else 173, dtype="float16")
+            pattern = (30 + rr*.25 + cc*.125 + (0 if band == "415" else 28)).astype("float16")
+            pl = np.stack((pattern, pattern+2))
+            pl[:,3,0] = 145 if band == "415" else 173
             mask = np.zeros_like(pl, dtype=bool)
             mask[:, 3, [0, 3, 11]] = True
             mask[:, 79, 121] = True
@@ -105,7 +107,7 @@ def test_dataset_aligned_d4(data_root, monkeypatch, code):
     monkeypatch.setattr("data.loader.augment_code", lambda *args: code)
     plain = LunarGeometryDataset(data_root, "train")[0]
     item = LunarGeometryDataset(data_root, "train", augment=True)[0]
-    for key in ("raw_dem_m", "tx_map", "target_db", "valid_mask"):
+    for key in ("raw_dem_m", "tx_map", "target_db", "training_target_db", "valid_mask"):
         np.testing.assert_array_equal(item[key], spatial_transform(plain[key].numpy(), code))
     r, c = np.argwhere(item["tx_map"][0].numpy() == 1)[0]
     rr, cc = np.indices((256, 256))
@@ -465,3 +467,25 @@ def test_audit_required_failures_are_not_skipped(data_root, tmp_path, tmp_path_f
     assert audit.main(["--data-root", str(data_root), "--baseline-root", str(tmp_path / "absent"),
                        "--output", str(output)]) == 1
     assert json.loads(output.read_text())["passed"] is False
+
+
+def test_small_dataset_cannot_claim_official_full_or_best(data_root):
+    from training.config import resolve_config
+    from models.network import build_model
+    from training.metrics import selection_score
+    norm = fit_normalization(LunarInputDataset(data_root))
+    ds = NormalizedDataset(LunarGeometryDataset(data_root, "val"), norm)
+    before = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        model = build_model(resolve_config(experiment="geometry_residual"))
+        report = evaluate_model(model, ds, batch_size=2)
+        assert report["scope"] == "synthetic" and report["items_seen"] == 4
+        with pytest.raises(ValueError, match="official"):
+            selection_score(report)
+        with pytest.raises(ValueError, match="duplicate"):
+            evaluate_model(model, ds, indices=[0,0])
+        with pytest.raises(ValueError, match="indices"):
+            evaluate_model(model, ds, indices=[len(ds)])
+    finally:
+        torch.set_num_threads(before)

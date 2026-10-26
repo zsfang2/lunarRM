@@ -33,7 +33,14 @@ python train.py --config configs/geometry_fspl_only.json --dry-run --device cpu
 `film_layers`和`condition_dim`。默认FiLM位置为bottleneck、decoder_256、decoder_128；
 也允许decoder_64/decoder_32，未知或重复位置报错。关闭geometry时特征顺序改为H/tx/log_frequency；
 关闭frequency_channel只清零该通道，若要关闭所有学习频率条件应使用geometry_fspl_only。
-新profile要求双频raw-dB MSE；严格损失与预算训练会在后续接入。B/C解析后的公共配置保持一致。
+新profile要求双频raw-dB MSE；严格loss函数和评价覆盖门槛已实现，预算训练会在后续接入。
+B/C解析后的公共配置保持一致。损失按每频全部有效像素求均值后等权，不做208²缩放；
+缺任一频有效像素时必须跳过更新并记录原因。
+
+评价输出rmse_415mhz、rmse_5775mhz、mean_rmse、SSE/有效像素数及scope。
+正式full范围绑定发布metadata/index身份与固定4660对band/sample_id；官方子集和合成夹具
+都不能用于正式best选择。已用固定未训练模型的真实single/multi双频子集核验指标参考，
+这是计算正确性检查，不是短训练成绩或性能改善证据。详见[训练说明](../training/README.md)。
 
 可复现只读审计命令：
 

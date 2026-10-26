@@ -49,3 +49,36 @@ def masked_band_loss(pred, target, mask, bands, *, kind="mae", geometric_los=Non
             raise FloatingPointError("non-finite loss reduction")
         result.update(error=error, loss=error / (208 if kind == "mae" else 208**2))
     return result
+
+
+def strict_band_mse(pred, target, mask, bands):
+    """Unscaled dB² loss with exactly half weight per valid band population.
+
+    An empty individual item is allowed; an empty entire band skips the update.
+    A caller must count consecutive skips and stop sustained lack of progress.
+    """
+    validate_batch(pred, target, mask, bands)
+    if not pred.is_floating_point() or not target.is_floating_point():
+        raise ValueError("prediction and target must be floating dB")
+    counts = mask.flatten(1).sum(1)
+    terms, pixels, missing = [], {}, []
+    for band in ("415", "58"):
+        rows = torch.tensor([b == band for b in bands], device=mask.device, dtype=torch.bool)
+        selected = mask & rows[:, None, None, None]
+        pixels[band] = int(selected.sum())
+        if pixels[band] == 0:
+            missing.append(band)
+            continue
+        # Index first; invalid values never participate in subtraction/squaring.
+        dtype = torch.float64 if pred.dtype == torch.float64 or target.dtype == torch.float64 else torch.float32
+        p, t = pred[selected].to(dtype), target[selected].to(dtype)
+        if not torch.isfinite(p).all() or not torch.isfinite(t).all():
+            raise FloatingPointError("non-finite valid prediction/target")
+        mean = (p-t).square().mean()
+        if not torch.isfinite(mean):
+            raise FloatingPointError("non-finite raw dB loss reduction")
+        terms.append(mean)
+    loss = None if missing else .5*terms[0] + .5*terms[1]
+    return {"loss": loss, "error": loss, "valid_pixels": int(counts.sum()),
+            "skipped_items": int((counts == 0).sum()), "band_valid_pixels": pixels,
+            "missing_bands": missing, "skip_reason": "missing_valid_band:" + ",".join(missing) if missing else None}

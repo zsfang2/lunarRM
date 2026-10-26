@@ -33,10 +33,15 @@ class BandMetrics:
                      "mae_db": r["sae"] / r["valid_pixels"] if r["valid_pixels"] else None}
                  for b, r in self.totals.items()}
         scores = [r["rmse_db"] for r in bands.values()]
-        return {"bands": bands, "equal_band_rmse_db": sum(scores) / 2 if all(s is not None for s in scores) else None}
+        mean = sum(scores) / 2 if all(s is not None for s in scores) else None
+        return {"bands": bands, "equal_band_rmse_db": mean, "mean_rmse": mean,
+                "rmse_415mhz": bands["415"]["rmse_db"], "rmse_5775mhz": bands["58"]["rmse_db"]}
 
 
-def selection_score(report):
+def selection_score(report, *, require_official=False):
+    if require_official or "validation_contract" in report:
+        from training.validation_population import require_full_coverage
+        require_full_coverage(report)
     if report.get("scope") != "full" or report.get("items_seen") != report.get("items_expected"):
         raise ValueError("best selection requires full validation coverage")
     score = report.get("equal_band_rmse_db")

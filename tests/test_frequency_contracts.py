@@ -10,6 +10,9 @@ from models.network import compose_pathloss_db
 import torch
 from training.config import resolve_config
 from models.network import build_model, forward_batch
+from training.losses import strict_band_mse, masked_band_loss
+from training.metrics import BandMetrics, selection_score
+from training.validation_population import load_population, classify_coverage
 
 
 @pytest.fixture(autouse=True)
@@ -196,3 +199,99 @@ def test_frequency_config_parity_controls_and_rejections():
     with pytest.raises(ValueError):
         resolve_config(experiment="tiny_unet", overrides={"features": ["H", "tx", "log_frequency"]})
     assert "film_enabled" not in resolve_config(experiment="tiny_unet").to_dict()
+
+
+def test_strict_loss_pixel_weighting_and_invalid_gradients():
+    pred = torch.tensor([1., 3., 7., 9., 5., float("nan"), float("inf"), 2.], dtype=torch.float64).reshape(4,1,1,2).requires_grad_()
+    target = torch.zeros_like(pred)
+    mask = torch.tensor([1,1,1,0,1,0,0,0], dtype=torch.bool).reshape_as(pred)
+    bands = ["415", "415", "58", "58"]
+    result = strict_band_mse(pred, target, mask, bands)
+    expected = .5*((1+9+49)/3 + 25)
+    assert result["loss"].item() == pytest.approx(expected, abs=1e-12)
+    assert result["band_valid_pixels"] == {"415": 3, "58": 1}
+    assert result["skipped_items"] == 1 and result["skip_reason"] is None
+    result["loss"].backward()
+    expected_grad = torch.tensor([1/3,1,7/3,0,5,0,0,0],dtype=torch.float64).reshape_as(pred)
+    torch.testing.assert_close(pred.grad, expected_grad, rtol=0, atol=1e-12)
+    modified = target.clone(); modified[~mask] = float("nan")
+    repeat = strict_band_mse(pred.detach(), modified, mask, bands)
+    assert repeat["loss"].item() == result["loss"].item()
+
+
+def test_strict_loss_skips_missing_band_but_rejects_valid_nonfinite():
+    pred = torch.tensor([1.,3.]).reshape(2,1,1,1)
+    target, mask = torch.zeros_like(pred), torch.ones_like(pred,dtype=torch.bool)
+    assert strict_band_mse(pred,target,mask,["415","58"])["loss"].item() == 5
+    assert masked_band_loss(pred,target,mask,["415","58"],kind="mse")["loss"].item() == pytest.approx(5/208**2)
+    mask[1] = False
+    result = strict_band_mse(pred,target,mask,["415","58"])
+    assert result["loss"] is None and result["missing_bands"] == ["58"]
+    assert result["skip_reason"]
+    mask[:] = False
+    assert strict_band_mse(pred,target,mask,["415","58"])["loss"] is None
+    mask[0] = True; pred[0] = float("nan")
+    with pytest.raises(FloatingPointError):
+        strict_band_mse(pred,target,mask,["415","58"])
+
+
+@pytest.mark.parametrize("partition", [(6,), (1,1,1,1,1,1), (2,3,1)])
+def test_metrics_independent_numpy_partition_reference(partition):
+    rng = np.random.default_rng(42)
+    target = rng.uniform(10,250,(6,1,5,7))
+    pred = target + rng.normal(size=target.shape)*13
+    mask = rng.uniform(size=target.shape) > .4
+    mask[1] = False
+    bands = ["415","58","415","58","58","415"]
+    pred[~mask] = np.nan; target[~mask] = np.inf
+    expected = {}
+    for band in ("415","58"):
+        select = mask & np.asarray([b == band for b in bands])[:,None,None,None]
+        delta = pred[select]-target[select]
+        expected[band] = (float(np.sum(delta**2)), int(select.sum()))
+    metrics, start = BandMetrics(), 0
+    for size in partition:
+        end = start+size
+        metrics.update(torch.from_numpy(pred[start:end]),torch.from_numpy(target[start:end]),torch.from_numpy(mask[start:end]),bands[start:end])
+        start = end
+    report = metrics.report()
+    for band, key in (("415","rmse_415mhz"),("58","rmse_5775mhz")):
+        sse,n = expected[band]
+        assert report["bands"][band]["sse"] == pytest.approx(sse, abs=1e-9)
+        assert report["bands"][band]["valid_pixels"] == n
+        assert report[key] == pytest.approx(np.sqrt(sse/n), abs=1e-8)
+    assert report["mean_rmse"] == pytest.approx((report["rmse_415mhz"]+report["rmse_5775mhz"])/2, abs=1e-12)
+
+
+def test_frozen_official_population_and_selection_guards():
+    population = load_population()
+    pairs = [(band,sid) for band in population["bands"] for sid in population["sample_ids"]]
+    source = population["source_sha256"]
+    full = classify_coverage(pairs, source, limited=False)
+    assert full["scope"] == "full" and len(pairs) == 4660
+    report = {**full, "items_seen": 4660, "items_expected": 4660, "equal_band_rmse_db": 7.}
+    assert selection_score(report, require_official=True) == 7
+    subset = classify_coverage(pairs[:10], source, limited=True)
+    synthetic = classify_coverage(pairs[:10], {}, limited=False)
+    assert subset["scope"] == "subset" and synthetic["scope"] == "synthetic"
+    for coverage in (subset, synthetic):
+        with pytest.raises(ValueError):
+            selection_score({**coverage, "scope": "full", "items_seen": 10, "items_expected": 10,
+                             "equal_band_rmse_db": 1.}, require_official=True)
+    for broken in (pairs[:-1], pairs+[pairs[0]], [("58","not_a_sample")]+pairs[1:]):
+        with pytest.raises(ValueError):
+            classify_coverage(broken, source, limited=False)
+    report["coverage"]["pairs_sha256"] = "wrong"
+    with pytest.raises(ValueError):
+        selection_score(report, require_official=True)
+
+
+def test_metric_empty_band_and_nonfinite_valid_values():
+    metrics = BandMetrics()
+    pred = torch.tensor([1.,float("nan")]).reshape(1,1,1,2)
+    mask = torch.tensor([True,False]).reshape_as(pred)
+    metrics.update(pred,torch.zeros_like(pred),mask,["415"])
+    report = metrics.report()
+    assert report["rmse_415mhz"] == 1 and report["rmse_5775mhz"] is None and report["mean_rmse"] is None
+    with pytest.raises(FloatingPointError):
+        metrics.update(pred,torch.zeros_like(pred),~mask,["58"])
