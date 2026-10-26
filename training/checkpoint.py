@@ -19,11 +19,17 @@ def read_checkpoint(path):
         state = torch.load(path, map_location="cpu", weights_only=True)
     except Exception as exc:
         raise ValueError(f"unreadable checkpoint: {path}") from exc
-    if not isinstance(state, dict) or state.get("format_version") != 1:
+    if not isinstance(state, dict) or state.get("format_version") not in (1, 2):
         raise ValueError("unsupported checkpoint format")
     for key in ("model", "config", "data_identity"):
         if not isinstance(state.get(key), dict):
             raise ValueError(f"checkpoint missing {key}")
+    if state["format_version"] == 2:
+        from training.frequency_checkpoint import validate_format
+        validate_format(state)
+        return state
+    if state["config"].get("model") == "frequency_unet":
+        raise ValueError("frequency model requires checkpoint version 2")
     from models.presets import LEGACY_NAMES
     name = state["config"].get("experiment")
     state["config"]["experiment"] = LEGACY_NAMES.get(name, name)
@@ -31,6 +37,9 @@ def read_checkpoint(path):
 
 
 def validate_inference(state, cfg, dataset):
+    if state["format_version"] == 2:
+        from training.frequency_checkpoint import validate_inference as validate_frequency
+        return validate_frequency(state, cfg, dataset)
     expected = cfg.to_dict()
     mismatches = [key for key in INFERENCE_KEYS if state["config"].get(key) != expected[key]]
     if mismatches:

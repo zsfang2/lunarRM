@@ -1,0 +1,259 @@
+"""Shared B/C execution loop with durable budgets and consumed-batch resumes."""
+from pathlib import Path
+import random
+import time
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader
+
+from data.loader import dataset_from_config
+from data.normalization import FrozenNormalization
+from data.sampling import ConsumedBatchSampler
+from models.network import build_model, forward_batch
+from training.budget import BudgetLedger, SMOKE_LEDGER, atomic_json
+from training.checkpoint import atomic_save, read_checkpoint, restore_rng
+from training.config import resolve_config, validate_runtime
+from training.evaluation import evaluate_model
+from training.frequency_checkpoint import (capture_rng, data_identity, input_output_contract,
+                                           validate_resume)
+from training.losses import strict_band_mse
+from training.metrics import selection_score
+from training.provenance import code_identity
+
+
+def fixed_rows(dataset):
+    """First published single/multi identity, no label-based selection."""
+    selected = [next((i for i, row in enumerate(dataset.rows) if row["group"] == group), None)
+                for group in ("single", "multi")]
+    selected = [i for i in selected if i is not None]
+    if len(selected) < 2:  # Small synthetic datasets may contain only one group.
+        selected = sorted(set(selected + list(range(min(2, len(dataset.rows))))))
+    return selected
+
+
+def _live_inputs(dataset):
+    dataset.validate_inputs()
+    # Supervision identities are recorded separately and never used by inference.
+    store = dataset.raw_dataset.store
+    from data.storage import file_identity
+    for name, previous in dataset.supervision_identity["files"].items():
+        current = file_identity(store.root / name)
+        if any(current.get(k) != previous[k] for k in current):
+            raise ValueError(f"supervision identity changed: {name}")
+
+
+def train_frequency(cfg, *, mode, max_steps=None, max_seconds=None, budget_file=None,
+                    pause_after_steps=None, max_skips=None):
+    """Explicit execution only. pause_after_steps is an invocation boundary,
+    not a new allocation. Smoke always uses the repository's one B/C ledger.
+
+    Each completed batch commits a checkpoint and ledger. A crash between those
+    files leaves an unsafe marker and is rejected, never silently rolled back.
+    """
+    setup_start = time.monotonic()
+    cfg = resolve_config(overrides=cfg.to_dict())
+    if cfg.model != "frequency_unet" or mode not in ("smoke", "execute"):
+        raise ValueError("explicit frequency smoke/execute required")
+    validate_runtime(cfg, for_training=True)
+    if cfg.batch_size % 2:
+        raise ValueError("frequency training needs balanced dual-band batches")
+    if pause_after_steps is not None and (type(pause_after_steps) is not int or pause_after_steps < 1):
+        raise ValueError("pause_after_steps must be positive")
+    state = read_checkpoint(cfg.resume) if cfg.resume else None
+    saved_execution = state["execution"] if state and state["format_version"] == 2 else {}
+    norm = FrozenNormalization(state["normalization"]) if state and state["format_version"] == 2 else None
+    if norm is not None and Path(cfg.normalization_file).exists():
+        if FrozenNormalization.from_file(cfg.normalization_file).identity != norm.identity:
+            raise ValueError("resume normalization artifact changed")
+    train_set = dataset_from_config(cfg, "train", augment=True, normalization=norm)
+    val_set = dataset_from_config(cfg, "val", normalization=train_set.normalization)
+    _live_inputs(train_set)
+    _live_inputs(val_set)
+    rows = fixed_rows(train_set) if mode == "smoke" else list(range(len(train_set.rows)))
+    val_rows = fixed_rows(val_set) if mode == "smoke" else None
+    sampler = ConsumedBatchSampler(len(train_set.rows), rows, cfg.batch_size, cfg.seed)
+    max_steps = (saved_execution.get("max_steps", 50 if mode == "smoke" else cfg.epochs*len(sampler))
+                 if max_steps is None else max_steps)
+    max_seconds = (saved_execution.get("max_seconds", 300 if mode == "smoke" else 86400.)
+                   if max_seconds is None else max_seconds)
+    max_skips = saved_execution.get("max_skips", 10) if max_skips is None else max_skips
+    if type(max_skips) is not int or max_skips < 1:
+        raise ValueError("max_skips must be positive")
+    output = Path(cfg.output_dir)
+    if mode == "smoke":
+        ledger_path = SMOKE_LEDGER.resolve()
+        if budget_file is not None and Path(budget_file).resolve() != ledger_path:
+            raise ValueError(f"smoke budget-file must be the shared ledger: {ledger_path}")
+    else:
+        ledger_path = Path(budget_file or (state["budget"]["ledger_path"] if state else
+                                         str(output) + ".budget.json")).resolve()
+    if ledger_path.is_relative_to(Path(cfg.data_root)) or Path(cfg.data_root).is_relative_to(ledger_path):
+        raise ValueError("budget ledger must be outside read-only data")
+    if ledger_path == output or ledger_path.is_relative_to(output):
+        raise ValueError("budget ledger must survive the run directory, keep it outside output_dir")
+    execution = {"mode": mode, "max_steps": max_steps, "max_seconds": max_seconds, "max_skips": max_skips,
+                 "train_rows": rows, "val_rows": val_rows, "frequency_unit": "Hz"}
+    code = code_identity()
+    if state:
+        validate_resume(state, cfg, train_set, val_set, execution, sampler, code)
+        if Path(cfg.resume).resolve() != output / "last.pt" or not output.is_dir():
+            raise ValueError("resume must use the existing run's last.pt; relocation cannot reset budget")
+    # Model/optimizer compatibility is checked before allocating a run or ledger.
+    model = build_model(cfg).to(cfg.device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg.epochs)
+    scaler = torch.amp.GradScaler("cuda", enabled=cfg.amp)
+    step, consumed, consecutive = 0, 0, 0
+    history, best_metric, validation = [], None, None
+    if state:
+        model.load_state_dict(state["model"], strict=True)
+        optimizer.load_state_dict(state["optimizer"])
+        scheduler.load_state_dict(state["scheduler"])
+        scaler.load_state_dict(state["scaler"])
+        step, consumed, consecutive = state["global_step"], state["total_consumed"], state["consecutive_skips"]
+        history, best_metric, validation = state["history"], state["best_metric"], state["validation"]
+        restore_rng(state["rng"])
+    else:
+        random.seed(cfg.seed)
+        np.random.seed(cfg.seed % 2**32)
+        torch.random.default_generator.manual_seed(cfg.seed)
+        if cfg.device.startswith("cuda"):
+            torch.cuda.manual_seed_all(cfg.seed)
+    invocation_steps = 0
+    setup_seconds = time.monotonic() - setup_start
+    overhead = {"setup_seconds": setup_seconds, "checkpoint_seconds": 0., "validation_seconds": 0.}
+    with BudgetLedger(ledger_path, mode) as ledger:
+        ledger.attach(cfg.experiment, output, max_steps, max_seconds,
+                      resume=state["budget"] if state else None, checkpoint=cfg.resume)
+        previous_training_seconds = ledger.record["seconds"]
+        if state and (ledger.stop_reason() or consecutive >= max_skips or sampler.epoch >= cfg.epochs or
+                      state["stop_reason"] == "no_progress"):
+            return state
+        if not state:
+            ledger.begin()  # Reserve allocation before the first run-directory write.
+            output.mkdir(parents=True, exist_ok=False)
+            atomic_json({"config": cfg.to_dict(), "execution": execution,
+                         "train_sample_ids": [train_set.rows[i]["sample_id"] for i in rows],
+                         "val_sample_ids": [val_set.rows[i]["sample_id"] for i in val_rows] if val_rows else "all",
+                         "normalization_id": train_set.normalization.identity}, output / "run.json")
+
+        def snapshot(reason):
+            return {"format_version": 2, "resume_granularity": "consumed_batch_boundary",
+                    "config": cfg.to_dict(), "model": model.state_dict(), "optimizer": optimizer.state_dict(),
+                    "scheduler": scheduler.state_dict(), "scaler": scaler.state_dict(),
+                    "rng": capture_rng(cfg.device), "epoch": sampler.epoch, "global_step": step,
+                    "total_consumed": consumed, "consecutive_skips": consecutive,
+                    "sampler": sampler.state_dict(), "budget": ledger.snapshot(), "execution": execution,
+                    "normalization": train_set.normalization.to_dict(),
+                    "contract": input_output_contract(cfg, train_set.normalization),
+                    "data_identity": {"train": data_identity(train_set), "val": data_identity(val_set)},
+                    "code_identity": code, "validation": validation, "best_metric": best_metric,
+                    "stop_reason": reason, "history": history, "torch_version": str(torch.__version__),
+                    "threads": torch.get_num_threads(), "invocation_overhead": overhead.copy()}
+
+        def save(reason):
+            start = time.monotonic()
+            result = snapshot(reason)
+            atomic_save(result, output / "last.pt")
+            ledger.commit(output / "last.pt")
+            overhead["checkpoint_seconds"] += time.monotonic()-start
+            return result
+
+        def evaluate():
+            start = time.monotonic()
+            indices = ([band*len(val_set.rows)+row for band in range(2) for row in val_rows]
+                       if val_rows is not None else None)
+            result = evaluate_model(model, val_set, batch_size=cfg.batch_size, device=cfg.device,
+                                    num_workers=cfg.num_workers, indices=indices)
+            overhead["validation_seconds"] += time.monotonic()-start
+            return result
+
+        reason = None
+        while reason is None:
+            reason = (ledger.stop_reason() or ("no_progress" if consecutive >= max_skips else None) or
+                      ("epochs" if sampler.epoch >= cfg.epochs else None) or
+                      ("paused" if pause_after_steps is not None and invocation_steps >= pause_after_steps else None))
+            if reason:
+                break
+            train_set.set_epoch(sampler.epoch)
+            loader = DataLoader(train_set, batch_sampler=sampler, num_workers=cfg.num_workers,
+                                generator=torch.Generator().manual_seed(cfg.seed + sampler.epoch),
+                                **({"multiprocessing_context": "spawn", "timeout": 120} if cfg.num_workers else {}))
+            iterator = None
+            while len(sampler):
+                reason = (ledger.stop_reason() or ("no_progress" if consecutive >= max_skips else None) or
+                          ("paused" if pause_after_steps is not None and invocation_steps >= pause_after_steps else None))
+                if reason:
+                    break
+                ledger.begin()
+                start = time.monotonic()
+                if iterator is None:
+                    iterator = iter(loader)  # Include worker startup/prefetch in training time.
+                batch = next(iterator)
+                model.train()
+                optimizer.zero_grad(set_to_none=True)
+                with torch.autocast(device_type="cuda" if cfg.device.startswith("cuda") else "cpu", enabled=cfg.amp):
+                    prediction = forward_batch(model, batch, device=cfg.device)
+                details = strict_band_mse(prediction, batch["training_target_db"].to(cfg.device),
+                                          batch["valid_mask"].to(cfg.device), batch["band"])
+                loss = details["loss"]
+                updated = loss is not None
+                if updated:
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(optimizer)
+                    if any(p.grad is not None and not torch.isfinite(p.grad).all() for p in model.parameters()):
+                        raise FloatingPointError("nonfinite parameter gradient; unsafe run stopped")
+                    scaler.step(optimizer)
+                    scaler.update()
+                    step += 1
+                    invocation_steps += 1
+                    consecutive = 0
+                else:
+                    consecutive += 1
+                if cfg.device.startswith("cuda"):
+                    torch.cuda.synchronize(cfg.device)
+                elapsed = time.monotonic() - start
+                sampler.mark_consumed()
+                consumed += 1
+                ledger.consume(elapsed, updated)
+                history.append({"global_step": step, "epoch": sampler.epoch, "cursor": sampler.cursor,
+                                "samples": list(zip(batch["band"], batch["sample_id"])),
+                                "augmentation": batch["augmentation_code"].tolist(),
+                                "loss_db2": float(loss.detach()) if updated else None,
+                                "skip_reason": details["skip_reason"], "training_seconds": elapsed})
+                epoch_complete = not len(sampler)
+                if epoch_complete:
+                    if any(item["loss_db2"] is not None for item in history[-len(sampler.base):]):
+                        scheduler.step()
+                        sampler.next_epoch()
+                    else:
+                        # An entirely skipped epoch cannot advance the LR schedule.
+                        reason = "no_progress"
+                save("batch_boundary")
+                if epoch_complete:
+                    if mode == "execute":
+                        validation = evaluate()
+                        # Synthetic data remains valid for testing, never formal best.
+                        if validation["scope"] == "full":
+                            score = selection_score(validation, require_official=True)
+                            if best_metric is None or score < best_metric:
+                                best_metric = score
+                                atomic_save(snapshot("official_best"), output / "best.pt")
+                    break
+            del iterator, loader
+        _live_inputs(train_set)
+        _live_inputs(val_set)
+        validation = evaluate()
+        ledger.begin()  # Hash/ledger update is also a protected transaction.
+        result = save(reason)
+        invocation_wall = time.monotonic()-setup_start
+        overhead["other_seconds"] = max(0., invocation_wall - sum(overhead.values()) -
+                                        (ledger.record["seconds"] - previous_training_seconds))
+        atomic_json({"stop_reason": reason, "global_step": step, "total_consumed": consumed,
+                     "budget": ledger.snapshot(), "validation": validation, "overhead": overhead,
+                     "invocation_wall_seconds_before_report_write": invocation_wall},
+                    output / "result.json")
+        print(f"{cfg.experiment}: {reason}; steps={step}, consumed={consumed}, "
+              f"training_seconds={ledger.record['seconds']:.3f}", flush=True)
+        return result

@@ -24,7 +24,7 @@
 
 `losses.strict_band_mse`先索引有效像素再计算原始dB²误差，两个频段各自按全部有效像素
 求均值，再各乘0.5。空样本允许存在，但任一整频段没有有效像素时返回`loss=None`、
-`missing_bands`和`skip_reason`，供后续训练循环跳过并累计无进展次数；不回退为单频或除以208²。
+`missing_bands`和`skip_reason`，训练循环跳过并累计无进展次数；不回退为单频或除以208²。
 有效预测/标签含NaN/Inf时报错，无效区域不影响loss和梯度。旧`masked_band_loss`保持旧profile语义。
 
 `BandMetrics`以float64累计每频SSE/有效像素数，保留原字段并提供`rmse_415mhz`、
@@ -42,4 +42,70 @@
 `evaluate_model(..., indices=[...])`允许预先指定分层小集合，报告明确为非完整范围。
 冻结清单证明身份覆盖，不表示对全部大数组做了内容哈希；数据数组仍使用既有只读/身份约定。
 固定预测的NumPy参考与不同batch分区通过1e-8dB检查，GPU模型本身的batch数值差异另行处理。
-新训练/预算/step checkpoint仍待实现，不能绕过现有训练guard直接调用旧epoch循环。
+新模型使用`frequency_engine.py`共同执行循环；旧`engine.py`继续处理v1模型与epoch恢复。
+
+## B/C受预算执行与步恢复
+
+以下是可执行命令，正式训练只由用户显式启动。真实B/C短训练证据仍待后续task9完成；
+当前恢复与预算验证使用合成256²夹具，不是实际比赛成绩。
+
+```bash
+# 默认check，不访问训练数据或GPU，不创建run；配置可以单独检查。
+python train.py --config configs/frequency_film.json --device cpu
+
+# 共用固定小集合：发布索引顺序中首个single和首个multi，各自双频。
+# 预算各50步/300训练秒；先完成当前epochs或先达到预算都停止。
+python train.py --config configs/geometry_residual.json --device cpu \
+  --data-root /path/to/dataset --output-dir runs/geometry_residual_smoke \
+  --smoke --pause-after-steps 2
+python train.py --config configs/frequency_film.json --device cpu \
+  --data-root /path/to/dataset --output-dir runs/frequency_film_smoke \
+  --smoke --pause-after-steps 2
+
+# 恢复既有分配，不能增加原max-steps/max-seconds/epochs或改变输出目录。
+python train.py --resume runs/frequency_film_smoke/last.pt --smoke --pause-after-steps 1
+
+# 正式全数据训练：只提供命令，不自动运行。固定总epochs和累计上限。
+python train.py --config configs/frequency_film.json --device cuda:0 \
+  --data-root /path/to/dataset --output-dir runs/frequency_film_formal \
+  --execute --epochs 20 --max-seconds 86400
+python train.py --resume runs/frequency_film_formal/last.pt --execute
+
+# v2评价从checkpoint读取归一化；去掉max-per-band请求完整4660项评价。
+python evaluate.py --checkpoint runs/frequency_film_smoke/last.pt --device cpu \
+  --max-per-band 2 --output reports/frequency_film/subset_eval.json
+```
+
+`--max-steps`/`--max-seconds`可在首次运行时降低分配；smoke不能超过每模型50步/300秒。
+`--pause-after-steps`只限制当前调用的有效更新，不减少或重置总分配。训练小集合身份写入
+`run.json`；全部消费身份、D4代码、loss、skip原因和训练秒数保存在checkpoint的history。
+正式模式默认max-steps为epochs×每epoch batch数，默认墙钟上限86400训练秒，可显式缩小。
+
+smoke只使用仓库固定`reports/frequency_film/smoke_budget.json`；`--budget-file`若显式指定，
+必须指向这个路径。B/C分别一份分配，合计不超过100次更新/600秒启动额度，不转借节余。
+新输出目录、删账本或旧checkpoint不会重新获得额度。账本旁`.identity`保留分配身份，
+`.lock`提供进程互斥；这些文件是恢复状态，不能删除来重跑。正式模式默认使用
+`<output-dir>.budget.json`，也可显式指定输出目录外的独立账本。
+
+每batch开始前检查累计额度，训练计时包含读取batch、前向/反向和更新（CUDA同步）。
+当前在途batch允许完成，超时部分单列`budget.overrun_seconds`；达到上限后不启动新batch。
+配置/数据/模型准备、验证和checkpoint保存开销单独写`result.json`的overhead，
+不把它们称为网络训练时间。每个完整消费边界原子保存last.pt，再提交带文件SHA256的账本；
+两文件之间崩溃或运行中异常会留下running状态并拒绝自动续训，不回滚或退款。
+正常安全停机后可重启；耗尽预算、无进展或已完成epochs的重启不执行任何新更新。
+
+v2包含权重、AdamW/余弦/AMP、CPU/Python/NumPy及实际CUDA训练时的CUDA RNG、
+epoch/global_step、已消费batch游标、累计预算、配置/物理单位/嵌入归一化、输入和监督
+独立身份、代码摘要及带scope指标。重启要求自己的last.pt、原始schedule/执行范围/特征/
+单位/统计/数据/代码、PyTorch版本和线程数一致；可改变worker数，按已消费游标重建。
+worker预取不推进保存游标。CPU单线程连续3步与1+2步恢复验证逐位一致；GPU只承诺状态恢复。
+初始化仅seed局部CPU generator；配置检查不会重置加速器随机状态。
+
+缺频batch不更新参数，连续skip达到`--max-skips`（默认10）或整epoch无更新即停止；
+调度器只在有有效更新的完整epoch后推进。空epoch不会改变学习率。
+smoke验证固定single/multi子集且永远不写best.pt；正式模式在epoch末完整验证，
+只有官方4660项覆盖证明通过`require_official=True`时才更新best.pt。
+合成夹具的全遍历也不能选择正式best。
+
+`frequency_checkpoint.load_inference`可在没有训练标签和外部统计文件时独立构造模型及
+val/test输入视图。图像文件输出与模板导出CLI属于下一实施任务；隐藏test未提供时不会改用val冒充test。

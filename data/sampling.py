@@ -5,6 +5,58 @@ import torch
 from torch.utils.data import Sampler
 
 
+class ConsumedBatchSampler(Sampler):
+    """Deterministic dual-band traversal; only the consumer advances the cursor.
+
+    Iteration/prefetch never commits progress. Each iterator snapshots its start,
+    so advancing the consumer cannot affect batches already queued by workers.
+    """
+    def __init__(self, total_rows, row_indices, batch_size, seed=42):
+        self.rows = list(row_indices)
+        if (not self.rows or len(set(self.rows)) != len(self.rows) or
+                any(type(i) is not int or not 0 <= i < total_rows for i in self.rows)):
+            raise ValueError("invalid fixed training rows")
+        self.total_rows = total_rows
+        self.base = BalancedBatchSampler(len(self.rows), 2, batch_size, seed)
+        self.cursor = 0
+
+    @property
+    def epoch(self):
+        return self.base.epoch
+
+    def __len__(self):
+        return len(self.base) - self.cursor
+
+    def __iter__(self):
+        start = self.cursor
+        for number, indices in enumerate(self.base):
+            if number >= start:
+                yield [self.rows[i % len(self.rows)] + (i // len(self.rows))*self.total_rows for i in indices]
+
+    def mark_consumed(self):
+        if self.cursor >= len(self.base):
+            raise ValueError("no unconsumed batch")
+        self.cursor += 1
+
+    def next_epoch(self):
+        if self.cursor != len(self.base):
+            raise ValueError("cannot finish an incomplete epoch")
+        self.base.set_epoch(self.epoch + 1)
+        self.cursor = 0
+
+    def state_dict(self):
+        return {"total_rows": self.total_rows, "row_indices": self.rows[:],
+                "base": self.base.state_dict(), "cursor": self.cursor}
+
+    def load_state_dict(self, state):
+        if (set(state) != set(self.state_dict()) or state["total_rows"] != self.total_rows or
+                state["row_indices"] != self.rows or type(state["cursor"]) is not int or
+                not 0 <= state["cursor"] <= len(self.base)):
+            raise ValueError("consumed sampler state mismatch")
+        self.base.load_state_dict(state["base"])
+        self.cursor = state["cursor"]
+
+
 class BalancedBatchSampler(Sampler):
     def __init__(self, rows_per_band, num_bands, batch_size, seed=42):
         for name, value in (("rows_per_band", rows_per_band), ("num_bands", num_bands),

@@ -46,6 +46,7 @@ def evaluate_model(model, dataset, *, batch_size=16, device="cpu", num_workers=0
         classify_coverage(expected, source, limited=limited)
     loader = DataLoader(Subset(dataset, indices), batch_size=batch_size, shuffle=False,
                         drop_last=False, num_workers=num_workers,
+                        **({"generator": torch.Generator().manual_seed(0)} if strict_population else {}),
                         **({"multiprocessing_context": "spawn", "timeout": 120} if num_workers else {}))
     was_training = model.training
     model.to(device).eval()
@@ -87,6 +88,12 @@ def prepare_evaluation(cfg, checkpoint=None, *, need_los=False):
     validate_runtime(cfg)
     if cfg.model != "fspl" and checkpoint is None:
         raise ValueError("learned models require a checkpoint for evaluation")
+    if cfg.model == "frequency_unet":
+        if need_los:
+            raise ValueError("frequency grouped LOS evaluation is not supported")
+        from training.frequency_checkpoint import load_inference
+        model, dataset, _ = load_inference(checkpoint, cfg=cfg, supervised=True)
+        return model, dataset
     dataset = dataset_from_config(cfg, "val", need_los=need_los)
     model = build_model(cfg)
     if checkpoint is not None:
@@ -104,6 +111,8 @@ def evaluate_checkpoint(cfg, checkpoint=None, *, batch_size=None, max_per_band=N
     metrics = evaluate_model(model, dataset, batch_size=cfg.batch_size if batch_size is None else batch_size,
                              device=cfg.device, num_workers=cfg.num_workers, max_per_band=max_per_band,
                              grouped=grouped, coverage_edges=coverage_edges)
-    return {"metrics": metrics, "config": cfg.to_dict(), "data_identity": {"val": dataset.identity},
+    from training.frequency_checkpoint import data_identity
+    identity = data_identity(dataset) if cfg.model == "frequency_unet" else dataset.identity
+    return {"metrics": metrics, "config": cfg.to_dict(), "data_identity": {"val": identity},
             "code_identity": code_identity(), "checkpoint": file_identity(checkpoint, content_hash=True) if checkpoint else None,
             "target": "raw_db", "training_started": False}

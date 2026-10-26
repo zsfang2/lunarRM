@@ -24,7 +24,7 @@ class FrequencyUNet(nn.Module):
         # Construct common weights before C-only modules, using a local RNG so
         # unrelated prior random draws and FiLM creation cannot perturb them.
         with torch.random.fork_rng(devices=[]):
-            torch.manual_seed(cfg.seed)
+            torch.random.default_generator.manual_seed(cfg.seed)
             self.backbone = LunarUNet(in_channels=self.channels, base_channels=32)
             if cfg.film_enabled:
                 self.frequency_mlp = nn.Sequential(nn.Linear(1, cfg.condition_dim), nn.SiLU(),

@@ -1,7 +1,8 @@
 # 共享几何残差与频率FiLM
 
 当前已实现数据视图、冻结归一化、共享普通U-Net/FiLM、物理dB输出及配置工厂。
-训练预算/续训、新checkpoint、完整预测导出和诊断尚在实施中，不把随机初始前向结果当训练成绩。
+共同预算训练、v2步边界续训及独立加载已接入；真实短训练、完整预测导出和诊断尚在实施中，
+不把合成夹具训练或随机初始前向当真实训练成绩。
 旧Tiny/physics模型及checkpoint定义保持兼容。
 
 | 配置 | 学习型频率条件 | 输出 |
@@ -26,14 +27,15 @@ python train.py --config configs/geometry_fspl_only.json --dry-run --device cpu
 ```
 
 新profile未指定执行模式或使用`--dry-run`时只打印完整配置与参数量，不创建运行目录、
-不读取训练数据/权重、不探测训练CUDA。受预算训练接口完成前，`--execute`明确报错，
-不会把新模型送入旧epoch循环。旧profile启动方式保持原义。
+不读取训练数据/权重、不探测训练CUDA。`--smoke`明确启动固定子集受预算训练，
+`--execute`明确启动正式数据遍历；执行与恢复命令及账本规则见[训练说明](../training/README.md)。
+旧profile启动方式保持原义。
 
 可在JSON中设置`geometry_enabled`、`frequency_channel`、`film_enabled`、`use_fspl`、
 `film_layers`和`condition_dim`。默认FiLM位置为bottleneck、decoder_256、decoder_128；
 也允许decoder_64/decoder_32，未知或重复位置报错。关闭geometry时特征顺序改为H/tx/log_frequency；
 关闭frequency_channel只清零该通道，若要关闭所有学习频率条件应使用geometry_fspl_only。
-新profile要求双频raw-dB MSE；严格loss函数和评价覆盖门槛已实现，预算训练会在后续接入。
+新profile要求双频raw-dB MSE；共同训练循环已接入严格loss与评价覆盖门槛。
 B/C解析后的公共配置保持一致。损失按每频全部有效像素求均值后等权，不做208²缩放；
 缺任一频有效像素时必须跳过更新并记录原因。
 

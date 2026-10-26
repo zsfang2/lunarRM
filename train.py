@@ -34,9 +34,17 @@ def main(argv=None):
     parser.add_argument("--threads", type=int, default=1)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--execute", action="store_true", help="explicitly request training")
+    mode.add_argument("--smoke", action="store_true", help="fixed B/C subset with shared 100-step/600-second budget")
     mode.add_argument("--dry-run", action="store_true", help="validate only; do not train")
+    parser.add_argument("--max-steps", type=int)
+    parser.add_argument("--max-seconds", type=float)
+    parser.add_argument("--budget-file")
+    parser.add_argument("--pause-after-steps", type=int, help="save and pause this invocation without resetting allocation")
+    parser.add_argument("--max-skips", type=int)
     args = vars(parser.parse_args(argv))
     explicit_execute = args.pop("execute")
+    smoke = args.pop("smoke")
+    execution_options = {k: args.pop(k) for k in ("max_steps", "max_seconds", "budget_file", "pause_after_steps", "max_skips")}
     threads = args.pop("threads")
     execute = not args.pop("dry_run")
     path, experiment = args.pop("config"), args.pop("experiment")
@@ -53,12 +61,16 @@ def main(argv=None):
         values.update({k: v for k, v in args.items() if v is not None})
         cfg = resolve_config(path, experiment=experiment, overrides=values)
         if cfg.model == "frequency_unet":
-            if explicit_execute and execute:
-                raise ValueError("frequency budgeted training is not yet available; configuration checks only")
+            if explicit_execute or smoke:
+                from training.frequency_engine import train_frequency
+                train_frequency(cfg, mode="smoke" if smoke else "execute", **execution_options)
+                return
             from models.network import build_model, parameter_report
             print(json.dumps({"training_started": False, "mode": "check", "config": cfg.to_dict(),
                               "model": parameter_report(build_model(cfg))}, indent=2))
             return
+        if smoke or any(v is not None for v in execution_options.values()):
+            raise ValueError("budget execution controls require a frequency profile")
         validate_runtime(cfg, for_training=True)
         if cfg.batch_size % len(cfg.bands):
             raise ValueError("batch_size must be divisible by band count")

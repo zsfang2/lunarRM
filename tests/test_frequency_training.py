@@ -1,0 +1,245 @@
+"""Step-boundary replay and fail-closed budget integration on synthetic data."""
+from dataclasses import replace
+import json
+from pathlib import Path
+
+import pytest
+import torch
+
+from test_frequency_workflow import data_root  # shared published-layout fixture
+from data.loader import LunarInputDataset
+from data.normalization import fit_normalization
+from training.config import resolve_config
+
+
+@pytest.fixture(autouse=True)
+def cpu_threads():
+    old = torch.get_num_threads()
+    torch.set_num_threads(1)
+    yield
+    torch.set_num_threads(old)
+
+
+def configuration(data_root, tmp_path, name="run"):
+    artifact = fit_normalization(LunarInputDataset(data_root, "train"))
+    norm = tmp_path.parent / (tmp_path.name + "-normalization.json")
+    if not norm.exists():
+        artifact.save(norm)
+    return resolve_config(experiment="frequency_film", overrides={
+        "device": "cpu", "data_root": str(data_root), "normalization_file": str(norm),
+        "output_dir": str(tmp_path.parent / (tmp_path.name + "-" + name)),
+        "batch_size": 2, "epochs": 3})
+
+
+def assert_tree_equal(a, b):
+    if isinstance(a, torch.Tensor):
+        torch.testing.assert_close(a, b, rtol=0, atol=0)
+    elif isinstance(a, dict):
+        assert a.keys() == b.keys()
+        for k in a:
+            assert_tree_equal(a[k], b[k])
+    elif isinstance(a, (list, tuple)):
+        assert len(a) == len(b)
+        for x, y in zip(a, b):
+            assert_tree_equal(x, y)
+    else:
+        assert a == b
+
+
+def test_model_construction_does_not_seed_accelerators(monkeypatch):
+    from models.network import build_model
+    def forbidden(*a, **kw):
+        pytest.fail("CPU construction seeded an accelerator")
+    monkeypatch.setattr(torch.cuda, "manual_seed_all", forbidden)
+    if hasattr(torch, "xpu"):
+        monkeypatch.setattr(torch.xpu, "manual_seed_all", forbidden)
+    before = torch.get_rng_state().clone()
+    build_model(resolve_config(experiment="frequency_film", overrides={"device": "cpu"}))
+    assert torch.equal(before, torch.get_rng_state())
+
+
+def test_consumed_sampler_ignores_prefetch():
+    from data.sampling import ConsumedBatchSampler
+    sampler = ConsumedBatchSampler(9, [1, 4, 6, 8], 2, seed=42)
+    prefetched = list(sampler)
+    assert sampler.cursor == 0
+    sampler.mark_consumed()
+    restored = ConsumedBatchSampler(9, [1, 4, 6, 8], 2, seed=42)
+    restored.load_state_dict(sampler.state_dict())
+    assert list(restored) == prefetched[1:]
+    assert all(len(x) == 2 and x[0] < 9 <= x[1] for x in prefetched)
+
+
+def test_exact_step_resume_and_label_free_load(data_root, tmp_path):
+    from training.frequency_engine import train_frequency
+    from training.checkpoint import read_checkpoint
+    from training.frequency_checkpoint import load_inference
+    cfg = configuration(data_root, tmp_path)
+    options = dict(mode="execute", max_steps=3, max_seconds=120)
+    full = train_frequency(cfg, **options)
+    split_cfg = replace(cfg, output_dir=cfg.output_dir + "-split")
+    first = train_frequency(split_cfg, pause_after_steps=1, **options)
+    assert first["global_step"] == 1 and first["sampler"]["cursor"] == 1
+    resumed_cfg = replace(split_cfg, resume=split_cfg.output_dir + "/last.pt")
+    final = train_frequency(resumed_cfg, **options)
+    assert final["global_step"] == 3 and final["epoch"] == 1
+    assert not torch.equal(first["model"]["backbone.head.weight"], final["model"]["backbone.head.weight"])
+    for key in ("model", "optimizer", "scheduler", "scaler", "rng", "sampler"):
+        assert_tree_equal(full[key], final[key])
+    assert not (Path(cfg.output_dir) / "best.pt").exists()  # synthetic != official
+    exhausted = train_frequency(resumed_cfg, **options)
+    assert exhausted["global_step"] == 3
+    for change in ({"epochs": 4}, {"output_dir": split_cfg.output_dir + "-bypass"},
+                   {"features": tuple(reversed(cfg.features))}):
+        with pytest.raises(ValueError):
+            train_frequency(replace(resumed_cfg, **change), **options)
+    with pytest.raises(ValueError, match="execution|budget"):
+        train_frequency(resumed_cfg, **{**options, "max_steps": 4})
+    ledger = Path(final["budget"]["ledger_path"])
+    saved = ledger.read_bytes()
+    ledger.unlink()
+    with pytest.raises(ValueError, match="budget|ledger"):
+        train_frequency(resumed_cfg, **options)
+    ledger.write_bytes(saved)
+    normalization_bytes = Path(cfg.normalization_file).read_bytes()
+    changed = json.loads(normalization_bytes)
+    changed["statistics"]["log_distance_mean"] += 1
+    Path(cfg.normalization_file).write_text(json.dumps(changed))
+    with pytest.raises(ValueError, match="normalization"):
+        train_frequency(resumed_cfg, **options)
+    Path(cfg.normalization_file).write_bytes(normalization_bytes)
+    # Old checkpoint no longer matches the current ledger boundary.
+    from training.checkpoint import atomic_save
+    atomic_save(first, Path(split_cfg.output_dir) / "stale.pt")
+    with pytest.raises(ValueError):
+        train_frequency(replace(resumed_cfg, resume=split_cfg.output_dir + "/stale.pt"), **options)
+    # Neither normalization file nor any labels are needed for inference.
+    Path(cfg.normalization_file).unlink()
+    for path in data_root.glob("*.npy"):
+        if "_pl" in path.name or "_mask" in path.name:
+            path.unlink()
+    model, dataset, _ = load_inference(Path(cfg.output_dir) / "last.pt", data_root=data_root, split="test")
+    from torch.utils.data import DataLoader
+    from models.network import forward_batch
+    with torch.inference_mode():
+        result = forward_batch(model, next(iter(DataLoader(dataset, batch_size=2))))
+    assert result.shape == (2, 1, 256, 256) and torch.isfinite(result).all()
+    _, val_inputs, _ = load_inference(Path(cfg.output_dir) / "last.pt", data_root=data_root, split="val")
+    assert not val_inputs.has_supervision and "target_db" not in val_inputs[0]
+    assert read_checkpoint(Path(cfg.output_dir) / "last.pt")["format_version"] == 2
+
+
+def test_no_progress_stops_without_optimizer_or_scheduler(data_root, tmp_path):
+    import numpy as np
+    from training.frequency_engine import train_frequency
+    for path in data_root.glob("train_mask*.npy"):
+        value = np.load(path)
+        np.save(path, np.zeros_like(value))
+    cfg = configuration(data_root, tmp_path)
+    state = train_frequency(cfg, mode="execute", max_steps=5, max_seconds=120, max_skips=2)
+    assert state["global_step"] == 0 and state["total_consumed"] == 2
+    assert state["stop_reason"] == "no_progress"
+    again = train_frequency(replace(cfg, resume=cfg.output_dir + "/last.pt"),
+                            mode="execute", max_steps=5, max_seconds=120, max_skips=2)
+    assert again["total_consumed"] == 2
+    assert state["scheduler"]["last_epoch"] == 0 and not state["optimizer"]["state"]
+
+
+def test_budget_caps_and_uncommitted_boundary(tmp_path):
+    from training.budget import BudgetLedger
+    path = tmp_path / "ledger.json"
+    with BudgetLedger(path, "smoke") as ledger:
+        with pytest.raises(ValueError):
+            ledger.attach("geometry_residual", tmp_path / "b", 51, 300)
+        ledger.attach("geometry_residual", tmp_path / "b", 2, 10)
+        ledger.begin()
+    with BudgetLedger(path, "smoke") as ledger:
+        with pytest.raises(ValueError, match="unsafe|resume|existing"):
+            ledger.attach("geometry_residual", tmp_path / "b", 2, 10)
+
+
+def test_time_budget_counts_inflight_and_prevents_next_batch(data_root, tmp_path):
+    from training.frequency_engine import train_frequency
+    cfg = configuration(data_root, tmp_path)
+    options = dict(mode="execute", max_steps=3, max_seconds=.00001)
+    state = train_frequency(cfg, **options)
+    assert state["global_step"] == 1 and state["total_consumed"] == 1
+    assert state["stop_reason"] == "time_budget"
+    assert state["budget"]["overrun_seconds"] > 0
+    again = train_frequency(replace(cfg, resume=cfg.output_dir + "/last.pt"), **options)
+    assert again["budget"] == state["budget"]
+
+
+def test_smoke_shared_ledger_and_cli_default(data_root, tmp_path, monkeypatch, capsys):
+    import training.frequency_engine as engine
+    from train import main
+    from training.evaluation import evaluate_checkpoint
+    cfg = configuration(data_root, tmp_path)
+    ledger_path = Path(cfg.output_dir + "-shared.json")
+    monkeypatch.setattr(engine, "SMOKE_LEDGER", ledger_path)
+    main(["--experiment", "frequency_film", "--device", "cpu", "--output-dir", cfg.output_dir])
+    assert not Path(cfg.output_dir).exists() and '"training_started": false' in capsys.readouterr().out
+    with pytest.raises(ValueError, match="shared ledger"):
+        engine.train_frequency(cfg, mode="smoke", budget_file=cfg.output_dir + "-other.json")
+    main(["--experiment", "frequency_film", "--device", "cpu", "--data-root", cfg.data_root,
+          "--normalization-file", cfg.normalization_file, "--output-dir", cfg.output_dir,
+          "--batch-size", "2", "--epochs", "3", "--smoke", "--max-steps", "2",
+          "--max-seconds", "30", "--pause-after-steps", "1"])
+    checkpoint = Path(cfg.output_dir) / "last.pt"
+    from training.checkpoint import read_checkpoint, atomic_save
+    state = read_checkpoint(checkpoint)
+    assert state["global_step"] == 1 and state["validation"]["scope"] != "full"
+    assert not (Path(cfg.output_dir) / "best.pt").exists()
+    report = evaluate_checkpoint(cfg, checkpoint, max_per_band=1)
+    assert report["metrics"]["items_seen"] == 2
+    assert report["data_identity"]["val"]["supervision"]
+    with pytest.raises(ValueError, match="existing budget"):
+        engine.train_frequency(replace(cfg, output_dir=cfg.output_dir + "-reset"), mode="smoke")
+    # A separate allocation for B shares the same ledger and limits.
+    b = resolve_config(experiment="geometry_residual", overrides={k: v for k, v in cfg.to_dict().items()
+                       if k not in ("experiment", "film_enabled", "output_dir") } |
+                       {"output_dir": cfg.output_dir + "-b"})
+    bs = engine.train_frequency(b, mode="smoke", max_steps=1, max_seconds=30)
+    ledger = json.loads(ledger_path.read_text())
+    assert sum(r["steps"] for r in ledger["runs"].values()) == 2
+    assert bs["budget"]["ledger_id"] == state["budget"]["ledger_id"]
+    # Every contract mutation is rejected before any optimizer step or ledger mutation.
+    original = checkpoint.read_bytes()
+    ledger_bytes = ledger_path.read_bytes()
+    import copy
+    variants = []
+    bad = copy.deepcopy(state); bad["contract"]["frequency_unit"] = "MHz"; variants.append(bad)
+    bad = copy.deepcopy(state); bad["contract"]["features"].reverse(); variants.append(bad)
+    bad = copy.deepcopy(state); bad["normalization"]["statistics"]["log_distance_mean"] += 1; variants.append(bad)
+    bad = copy.deepcopy(state); bad["scheduler"]["last_epoch"] += 1; variants.append(bad)
+    bad = copy.deepcopy(state); bad["optimizer"]["state"] = {}; variants.append(bad)
+    bad = copy.deepcopy(state); bad["format_version"] = 1; variants.append(bad)
+    for bad in variants:
+        atomic_save(bad, checkpoint)
+        with pytest.raises(ValueError):
+            engine.train_frequency(replace(cfg, resume=str(checkpoint)), mode="smoke")
+        assert ledger_path.read_bytes() == ledger_bytes
+    checkpoint.write_bytes(original)
+    ledger_path.unlink()
+    with pytest.raises(ValueError, match="ledger missing"):
+        engine.train_frequency(replace(cfg, output_dir=cfg.output_dir + "-deleted-ledger"), mode="smoke")
+
+
+def test_workers_resume_consumed_not_prefetched():
+    from torch.utils.data import DataLoader, TensorDataset
+    from data.sampling import ConsumedBatchSampler
+    ds = TensorDataset(torch.arange(18))
+    sampler = ConsumedBatchSampler(9, [1, 4, 6, 8], 2)
+    expected = list(sampler)
+    loader = DataLoader(ds, batch_sampler=sampler, num_workers=1, prefetch_factor=4,
+                        multiprocessing_context="spawn", timeout=30)
+    iterator = iter(loader)
+    assert next(iterator)[0].tolist() == expected[0]
+    sampler.mark_consumed()
+    state = sampler.state_dict()
+    del iterator, loader
+    restored = ConsumedBatchSampler(9, [1, 4, 6, 8], 2)
+    restored.load_state_dict(state)
+    loader = DataLoader(ds, batch_sampler=restored, num_workers=1,
+                        multiprocessing_context="spawn", timeout=30)
+    assert [batch[0].tolist() for batch in loader] == expected[1:]
