@@ -1,174 +1,180 @@
 # LunarRM
 
-月面双频路径损耗预测：输入地形、发射机位置和频段，输出 256×256 路径损耗图（dB）。
-使用官方 train/val 划分。已有 Tiny U-Net 的最佳完整验证双频平均 RMSE 为 6.3475 dB。
+输入月面 DEM、发射机位置和频率，输出完整 `256×256` 路径损耗图，单位 dB。
+当前实现共享几何残差 U-Net（B）及频率 FiLM（C），共用七通道、冻结 train 归一化、
+FSPL 与有符号残差、双频等权原始 dB MSE。支持受预算短训练、步边界恢复、独立评价、
+无标签完整图预测、模板 CSV 导出及配对诊断/计时。
 
-当前分支 `feat/frequency-film` 用于实现共享几何残差 U-Net 与频率 FiLM，新方案尚待实施和验证。
-设计与验收见 [项目文档](docs/README.md)。旧 RLDiff 两阶段扩散方案已保存在
-`archive/rldiff-before-frequency-film-20261026` 分支（提交 `451f1c7`）。
+| 方法 | 已完成范围 | 正式准确率 |
+|---|---|---|
+| A：外部 RadioLunaDiff 的 K² → PMNet → 残差扩散 | 三入口兼容性审计；缺输入/预处理、权重、依赖及接口适配 | 未训练、未测 |
+| B：`geometry_residual` | 真实 2+1 步、固定四项 val 子集、恢复/预测/导出/诊断 | 未正式训练、未全量评价 |
+| C：`frequency_film` | 与 B 相同功能范围，额外频率 MLP/FiLM | 未正式训练、未全量评价 |
 
-## 文件结构
+固定子集两频平均 RMSE：B **16.793725 dB**、C **16.793159 dB**，仅为功能验证。
+历史 Tiny 完整验证记录为 **6.347514 dB**，范围和模型不同，不能据此归因 FiLM 优劣。
+实际预算、逐频指标、成本、历史数值回归和命令证据见[结果与验证](docs/results.md)。
+算法及输入契约见[模型教程](docs/frequency_model.md)，原版阻塞见[审计快照](docs/audit.md)。
 
-仓库按“数据加载 → 模型 → 训练与验证”组织。下面列出运行相关文件；
-各 Python 包中的 `__init__.py` 仅用于包初始化，在目录树中省略。
+## 环境与检查
 
-```text
-lunarRM/
-├── README.md                   项目介绍与运行方法
-├── requirements.txt            运行依赖
-├── .gitignore                  排除数据、权重、缓存与本地归档
-├── train.py                    训练入口，默认训练完整模型
-├── run_train.sh                转入仓库目录并调用 train.py
-├── evaluate.py                 加载权重，独立评价验证集
-├── docs/                       新方案草稿、实施计划及归档说明
-├── data/
-│   ├── README.md               数据格式与加载说明
-│   ├── paths.py                默认数据集路径
-│   ├── loader.py               读取样本并组装模型输入与标签
-│   ├── storage.py              只读访问 NPY 数组和 CSV 索引
-│   ├── features.py             自动计算固定物理与地形特征
-│   ├── transforms.py           归一化及训练数据增强
-│   ├── sampling.py             双频均衡采样
-│   └── cache.py                可选特征缓存
-├── models/
-│   ├── README.md               模型选择与可选对照说明
-│   ├── network.py              轻量 U-Net、模型构建与输出组合
-│   ├── unet.py                 普通 U-Net 对照网络
-│   └── presets.py              各模型的输入特征和输出方式
-├── training/
-│   ├── README.md               训练、验证与续训说明
-│   ├── config.py               配置解析与参数检查
-│   ├── engine.py               训练循环和每轮自动验证
-│   ├── losses.py               有效区域内的训练损失
-│   ├── metrics.py              双频 RMSE / MAE
-│   ├── evaluation.py           加载模型并执行验证
-│   ├── checkpoint.py           权重保存、读取和续训状态检查
-│   ├── reporting.py            可选分组指标统计
-│   └── provenance.py           记录本次运行的代码版本信息
-└── configs/
-    ├── README.md               配置使用方法
-    ├── physics_unet.json       完整模型常用超参数
-    └── tiny_unet.json          基础模型常用超参数
-```
-
-目录按代码职责划分。训练入口自动加载数据、构造模型、
-更新 U-Net 参数并进行验证；固定特征与输出组合自动执行。独立验证入口加载训练好的权重，
-使用相同的数据处理与模型构建流程。
-
-| 你想做什么 | 入口或文件 |
-| --- | --- |
-| 开始训练 | [train.py](train.py)，命令见下文 |
-| 更换数据位置 | 命令行 `--data-root`；长期修改默认值可编辑 [data/paths.py](data/paths.py) |
-| 修改学习率、轮数等超参数 | [configs/physics_unet.json](configs/physics_unet.json)，通过 `--config` 加载 |
-| 了解或修改网络结构 | [models/network.py](models/network.py)；模型选择见 [模型说明](models/README.md) |
-| 查看训练循环、损失与验证方式 | [训练说明](training/README.md) |
-| 验证已有权重 | [evaluate.py](evaluate.py) |
-
-运行产生的目录均不纳入 Git：`runs/` 保存权重和训练日志，`reports/` 保存独立验证报告，
-`cache/` 保存可选特征缓存，使用时自动创建。原始数据存放在独立的数据目录，路径通过 `--data-root` 指定；
-`data/` 目录存放加载代码。
-
-开发测试、检查工具和历史文档保留在本地 `archive/`，该目录由 Git 忽略。
-各目录的细节可继续阅读 [数据说明](data/README.md)、[模型说明](models/README.md)、
-[训练说明](training/README.md) 和 [配置说明](configs/README.md)。
-
-## 安装环境
+从仓库根目录执行。已有可用的 `lunar` 环境可直接使用；本次环境为 Python 3.11.17、
+PyTorch 2.5.1+cu124、NumPy 2.4.6、matplotlib 3.11.2。新环境示例：
 
 ```bash
 conda create -n lunar python=3.11 pip -y
 conda activate lunar
-python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cu121
-python -m pip install -r requirements.txt
+python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cu124
+python -m pip install -r requirements.txt pytest
 python -m pip check
-python -c "import torch; print(torch.__version__); print('GPU available:', torch.cuda.is_available())"
+python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+
+export LUNAR_DATA_ROOT=/path/to/dataset
+export LUNAR_BASELINE_ROOT=/path/to/RadioLunaDiff
+LUNAR_TEST_DATA_ROOT="$LUNAR_DATA_ROOT" python -B -m pytest -q tests
 ```
 
-上面采用 CUDA 12.1 的 PyTorch 构建，请根据运行机器的驱动选择兼容的
-[PyTorch 构建](https://pytorch.org/get-started/previous-versions/)。安装后确认 GPU 可用。
-如果 `conda activate` 不可用，先运行 `source "$(conda info --base)/etc/profile.d/conda.sh"`。
+CUDA 构建需与本机驱动兼容；也可使用 `--device cpu`。沙箱若无法连接 GPU 或创建
+DataLoader 共享 socket，需在允许这些资源的环境验证；不能由此断言宿主没有 CUDA。
+本次完整回归 **133 passed**；受限独立审查为 **131 passed、2 worker socket 失败**。
+未安装 A 的额外依赖。所有数据只读，输出必须在数据根目录外。
 
-## 直接训练
+## 一条完整的 B/C 运行流程
 
-进入仓库并激活环境后：
+下面是**新工作区、尚未分配 smoke 账本**的重现命令。当前本地已有各 3 步的运行和
+固定账本，不能删除或重建以重跑。已有权重可直接用于后面的只读评价、预测和诊断。
+本次没有执行下面的正式训练或全量模型验证命令。
+
+先审计输入/原版依赖，生成一次 train-only 统计，检查三种配置：
 
 ```bash
-python train.py --data-root /path/to/lunarRM -gpu 0
-# 或者：bash run_train.sh --data-root /path/to/lunarRM -gpu 0
+python -B -m training.audit --data-root "$LUNAR_DATA_ROOT" \
+  --baseline-root "$LUNAR_BASELINE_ROOT" --output reports/frequency_film/audit.json
+python -B -m data.normalization --data-root "$LUNAR_DATA_ROOT" \
+  --output cache/frequency_train_normalization_v1.json
+python train.py --config configs/geometry_residual.json --device cpu --dry-run
+python train.py --config configs/frequency_film.json --device cpu --dry-run
+python train.py --config configs/geometry_fspl_only.json --device cpu --dry-run
 ```
 
-将 `/path/to/lunarRM` 替换为你的数据集目录。默认训练完整模型 `physics_unet`，训练 20 轮，
-每轮自动验证，最佳权重保存到 `runs/physics_unet/best.pt`。
-**只有 U-Net 网络需要训练**。其他固定处理在训练和验证/推理的数据流程中自动完成，
-各模型通过同一个入口独立完成训练。
+已有统计/报告不覆盖；归一化只扫描 train 的 DEM/Tx，不读取 PL/mask、不优化。
+新 profile 默认仅检查，不访问训练数据或训练 GPU，也不创建 run。
+`geometry_fspl_only`保留可训练几何残差，同时关闭频率通道和 FiLM。
 
-终端默认显示训练和验证进度条：轮数、已完成 batch、速度、已用时间及预计剩余时间。
-训练条中的 `loss` 为当前轮已更新 batch 的平均优化损失，`lr` 为学习率；
-每轮结束打印验证 RMSE、历史最佳 RMSE，以及是否更新 `best.pt`。
-完整指标仍写入 `metrics.jsonl`。重定向到文件等非交互环境自动关闭动态进度条，保留每轮摘要。
-已有环境需安装新增依赖：`python -m pip install -r requirements.txt`。
-
-日常建议明确指定 GPU、模型和输出目录：
+以下首次短训练显式覆盖 JSON 默认 batch4 为本次验证所用 batch2，固定 seed42。
+每模型原累计上限50步/300训练秒，B/C合计100步/600秒；两次调用只做2+1步：
 
 ```bash
-python train.py --experiment physics_unet --data-root /path/to/lunarRM -gpu 0 --output-dir runs/physics_unet_seed42
+python train.py --config configs/geometry_residual.json --data-root "$LUNAR_DATA_ROOT" \
+  --device cuda:0 --batch-size 2 --num-workers 0 --threads 1 --seed 42 \
+  --smoke --max-steps 50 --max-seconds 300 --pause-after-steps 2 \
+  --budget-file reports/frequency_film/smoke_budget.json --output-dir runs/geometry_residual_smoke
+python train.py --config configs/frequency_film.json --data-root "$LUNAR_DATA_ROOT" \
+  --device cuda:0 --batch-size 2 --num-workers 0 --threads 1 --seed 42 \
+  --smoke --max-steps 50 --max-seconds 300 --pause-after-steps 2 \
+  --budget-file reports/frequency_film/smoke_budget.json --output-dir runs/frequency_film_smoke
+python train.py --resume runs/geometry_residual_smoke/last.pt --smoke --pause-after-steps 1
+python train.py --resume runs/frequency_film_smoke/last.pt --smoke --pause-after-steps 1
 ```
 
-先跑基础 U-Net 对照：
+smoke只验证固定single/multi子集，保存`last.pt`，不产生正式`best.pt`。账本、旁边的
+`.identity`/`.lock`及绑定run必须保留。恢复不退款、不扩额、不重放已消费batch；
+总epochs、数据/配置/源文件、PyTorch版本和线程数等必须匹配。上述恢复适用于同一实现下
+刚产生的状态；保存的Round6权重与当前源码身份不同，**当前版本会拒绝其优化恢复**，
+但支持独立推理。精确CPU恢复、pending评价/选模/报告恢复及模糊事务拒绝规则见
+[训练与恢复](training/README.md#bc受预算执行与步恢复)。
+
+独立子集评价与固定完整图预测：
 
 ```bash
-python train.py --experiment tiny_unet --data-root /path/to/lunarRM -gpu 0 --output-dir runs/tiny_unet_seed42
+python evaluate.py --checkpoint runs/frequency_film_smoke/last.pt \
+  --data-root "$LUNAR_DATA_ROOT" --device cpu --batch-size 1 --num-workers 0 \
+  --max-per-band 1 --output reports/frequency_film/checkpoint_subset.json
+python predict.py --checkpoint runs/geometry_residual_smoke/last.pt \
+  --data-root "$LUNAR_DATA_ROOT" --split val --device cuda:0 --batch-size 2 \
+  --sample-ids 00016_00 00124_00 --output-dir reports/frequency_film/maps_b
+python predict.py --checkpoint runs/frequency_film_smoke/last.pt \
+  --data-root "$LUNAR_DATA_ROOT" --split val --device cuda:0 --batch-size 2 \
+  --sample-ids 00016_00 00124_00 --output-dir reports/frequency_film/maps_c
 ```
 
-| 参数 | 默认值 | 什么时候修改 |
-| --- | --- | --- |
-| `-gpu` / `--gpu` | 默认 CUDA 设备，通常为可见的第 0 张卡 | 建议每次指定空闲 GPU |
-| `--experiment` | `physics_unet` | `tiny_unet` 为基础模型；其他可选对照见 models/README.md |
-| `--data-root` | `data/paths.py` 中的 `DEFAULT_DATA_ROOT` | 设置为你的数据集目录 |
-| `--output-dir` | `runs/模型名称` | 新训练使用尚不存在的目录 |
-| `--epochs` | 20 | 初始预算；模型对比时保持一致 |
-| `--batch-size` | 16 | 根据显存调整，双频时必须为偶数 |
-| `--num-workers` | 4 | 根据 CPU/内存调整加载进程数 |
-| `--seed` | 42 | 默认实验统一使用 42 |
-| `--lr` | 0.0003 | 调整学习率 |
-| `--weight-decay` | 0.0001 | 调整权重衰减 |
-| `--amp` | 关闭 | 可选混合精度，GPU/AMP 尚未实测 |
-| `--cache-dir` | 不使用缓存 | 可指定 `cache/physics`，自动缓存固定物理特征 |
-| `--dry-run` | 不启用 | 仅检查配置，不训练 |
+`--max-per-band`取索引前N项，每频1项的入口检查与结果表的single/multi四项子集不同。
+完整图预测只读输入，重放checkpoint内统计；不需要标签或外部统计文件。图为float32
+`(1,256,256)` raw dB，附身份/Hz/单位/维度/权重/统计/输入/代码/图摘要清单，保留全部像素。
 
-GPU 编号从 0 开始，指进程可见的设备。如果设置 `CUDA_VISIBLE_DEVICES=2`，只剩一张可见卡，
-应传 `-gpu 0`。`--device cpu` 可指定 CPU，不能与 `-gpu` 同时使用。
-线程库环境变量由入口自动设置。
-
-要集中编辑超参数，可修改 [完整模型配置](configs/physics_unet.json)，然后运行：
+创建明确标记的20行小模板，然后独立导出并生成固定诊断：
 
 ```bash
-python train.py --config configs/physics_unet.json --data-root /path/to/lunarRM -gpu 0
+python - <<'PY'
+import csv
+with open("reports/frequency_film/small_template.csv", "x", newline="") as f:
+    writer = csv.writer(f)
+    writer.writerow(["ID", "PL"])
+    for pixel in (65535, 257, 0, 512, 3):
+        for band in ("58", "415"):
+            for sample in ("00124_00", "00016_00"):
+                writer.writerow([f"pl{band}_{sample}_{pixel}", 0])
+PY
+python predict.py --manifest reports/frequency_film/maps_b/manifest.json \
+  --template reports/frequency_film/small_template.csv --csv reports/frequency_film/export_b.csv
+python predict.py --manifest reports/frequency_film/maps_c/manifest.json \
+  --template reports/frequency_film/small_template.csv --csv reports/frequency_film/export_c.csv
+python -m training.diagnostics \
+  --manifest-b reports/frequency_film/maps_b/manifest.json \
+  --manifest-c reports/frequency_film/maps_c/manifest.json --data-root "$LUNAR_DATA_ROOT" \
+  --device cuda:0 --threads 1 --warmups 5 --repeats 20 \
+  --template reports/frequency_film/small_template.csv --output-dir reports/frequency_film/paired_diagnostics
 ```
 
-仅指定 `--experiment` 使用内置默认值；使用 `--config` 才会读取该 JSON。
-命令行显式参数优先于 JSON。检查配置可加 `--dry-run`。
+导出保留ID与原顺序，sample_id内下划线完整保留，pixel按C-order查预测图；模板PL只是占位。
+诊断只对固定公开val身份附加GT/mask；GT/error/剖面按有效区显示，GT频差用mask交集，
+两方法/两频共享色标。分别记录纯网络与内存DEM/Tx到CPU图的计时，磁盘/CSV另计。
+已有输出目录或文件拒绝覆盖，重复只读实验请用新路径。
 
-## 恢复与验证
-
-中断后继续同一次训练：
+## 正式训练与完整验证命令（本次未执行）
 
 ```bash
-python train.py --resume runs/physics_unet_seed42/last.pt -gpu 0
+python train.py --config configs/frequency_film.json --data-root "$LUNAR_DATA_ROOT" \
+  --device cuda:0 --execute --epochs 20 --max-seconds 86400 --output-dir runs/frequency_film_formal
+python train.py --resume runs/frequency_film_formal/last.pt --execute
+python evaluate.py --checkpoint runs/frequency_film_formal/best.pt \
+  --data-root "$LUNAR_DATA_ROOT" --device cuda:0 --output reports/frequency_film/val_full.json
+
+# 全val完整图及公开800000行格式板导出；也是未执行的可选命令。
+python predict.py --checkpoint runs/frequency_film_formal/best.pt \
+  --data-root "$LUNAR_DATA_ROOT" --split val --device cuda:0 \
+  --output-dir reports/frequency_film/all_val_maps --template "$LUNAR_DATA_ROOT/sample_submission.csv"
 ```
 
-续训从 checkpoint 恢复模型、配置、输出目录和原总 epoch 预算。
-仅支持 epoch 边界恢复；恢复时保持原设备配置。重新训练则使用新输出目录。
+正式B可替换为`configs/geometry_residual.json`和独立输出目录。新profile只有`--smoke`或
+`--execute`进入优化。完整验证要求发布val全部4660个唯一身份；每频先累计有效像素SSE，
+分别开方求RMSE再等权平均。仅完整官方覆盖可选正式best，subset/synthetic不可。
+本地模板是公开val格式检查，隐藏test输入缺失；不能把val改名为test或声称比赛排名。
 
-输出目录保存 `config.json`（实际配置）、`metrics.jsonl`（每轮指标）、
-`last.pt`（续训状态）和 `best.pt`（双频等权 RMSE 最佳权重）。
+## 文件与模块
 
-训练结束后独立验证最佳权重：
+| 位置 | 已实现职责 |
+|---|---|
+| [train.py](train.py)、[run_train.sh](run_train.sh) | 配置检查、显式B/C预算执行、旧模型入口 |
+| [evaluate.py](evaluate.py)、[predict.py](predict.py) | checkpoint评价、完整图/manifest、独立模板导出 |
+| [data/](data/README.md) | `paths.py`路径；`storage.py`只读数组/身份；`loader.py`输入/监督视图与工厂 |
+| [data/geometry.py](data/geometry.py)、[data/normalization.py](data/normalization.py) | 原始天线几何、train-only统计/冻结七通道适配 |
+| [data/features.py](data/features.py)、[data/transforms.py](data/transforms.py) | 物理FSPL与旧特征、空间D4/旧归一化 |
+| [data/sampling.py](data/sampling.py)、[data/cache.py](data/cache.py) | 双频均衡/已消费游标、旧物理特征缓存 |
+| [models/](models/README.md) | `network.py`工厂/输出/共享forward；`unet.py`卷积块；`frequency_unet.py`共享FiLM；`presets.py`模型定义 |
+| [training/config.py](training/config.py)、[configs/](configs/README.md) | 参数合并/契约；B/C、解析频率对照与旧profile JSON |
+| [training/frequency_engine.py](training/frequency_engine.py)、[training/budget.py](training/budget.py) | B/C共同循环、持久累计预算与终止恢复 |
+| [training/checkpoint.py](training/checkpoint.py)、[training/frequency_checkpoint.py](training/frequency_checkpoint.py) | v1/v2读取、严格恢复与嵌入统计独立加载 |
+| [training/engine.py](training/engine.py) | 旧模型训练及epoch恢复 |
+| [training/losses.py](training/losses.py)、[training/metrics.py](training/metrics.py) | 新严格等频dB MSE、旧损失、float64双频指标 |
+| [training/evaluation.py](training/evaluation.py)、[training/validation_population.py](training/validation_population.py) | 评价分派、冻结`validation_population.json`与完整覆盖门槛 |
+| [training/prediction.py](training/prediction.py) | 输入专用预测、完整图身份与严格CSV映射 |
+| [training/reporting.py](training/reporting.py)、[training/diagnostics.py](training/diagnostics.py)、[training/benchmark.py](training/benchmark.py) | 旧分组/例图、固定配对图/剖面、两种计时/大小 |
+| [training/audit.py](training/audit.py)、[training/provenance.py](training/provenance.py) | 原版/数据审计、代码身份 |
+| [tests/](tests/README.md)、[docs/](docs/README.md) | 物理/模型/训练/预测/诊断回归，设计/审计/教程/结果 |
 
-```bash
-python evaluate.py --checkpoint runs/physics_unet_seed42/best.pt \
-  --device cuda:0 --output reports/physics_unet-val.json
-```
-
-完整验证包含 4,660 个双频样本项；在官方有效 mask 内，使用原始 dB 标签计算各频段 RMSE/MAE。
-验证集用于选模，结果报告为验证集性能。更多说明见
-[数据加载](data/README.md)、[模型](models/README.md)、[训练](training/README.md)。
+`runs/`、`reports/`、`cache/`保存本地权重、证据和统计，均由Git忽略；数据根独立存放。
+旧`tiny_unet`和11通道`physics_unet`保留原输出尺度/v1格式/epoch恢复，旧profile不带执行
+开关时仍可启动训练；使用新流程时请明确配置。历史兼容核验见[结果记录](docs/results.md)。
+项目旧两阶段RLDiff保存在`archive/rldiff-before-frequency-film-20261026`（`451f1c7`），
+可用`git show archive/rldiff-before-frequency-film-20261026:rldiff/README.md`读取；它与外部三阶段A分开记录。

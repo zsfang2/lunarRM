@@ -1,4 +1,4 @@
-# Frequency data and geometry checks
+# Frequency workflow checks
 
 Run from the repository root with an environment containing NumPy, PyTorch and pytest:
 
@@ -67,3 +67,10 @@ pending work before optimization, preserve the minimum best score and never spin
 on an empty loader. A separate interruption between checkpoint and ledger commits
 must remain fail-closed. Controlled coverage-valid scores in these tests are
 synthetic bookkeeping inputs, not measurements on official validation data.
+
+The final source regression records 133 passing tests in an unrestricted environment;
+the independent restricted run records 131 passes and the two worker socket failures.
+Historical Tiny/physics base-versus-current numerical checks and the real B/C smoke,
+prediction/export and diagnostic evidence are consolidated in [results](../docs/results.md).
+The historical Tiny uses real protected weights; the physics compatibility checkpoint
+is explicitly synthetic. Documentation-only delivery reuses the frozen full-suite log.

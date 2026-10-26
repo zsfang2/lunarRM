@@ -1,16 +1,22 @@
 # 训练与验证
 
-从仓库根目录运行 `python train.py --data-root /path/to/lunarRM -gpu 0`，默认训练完整模型。
-训练入口统一调用本目录中的实现。
+从仓库根目录通过配置选择B/C；默认检查，显式`--smoke`或`--execute`进入共同预算循环。
+完整命令链见[根README](../README.md)。不指定新profile仍会采用旧physics默认训练行为。
 
 - `engine.py`：U-Net 参数优化，每轮结束自动完整验证并保存权重。
+- `frequency_engine.py` / `budget.py`：B/C共同受预算循环、消费边界、pending终止恢复和持久累计账本。
 - `config.py`：合并默认值、模型选择、JSON 与命令行参数，后者优先。
 - `losses.py` / `metrics.py`：有效 mask 内训练损失与双频 RMSE/MAE。
 - `checkpoint.py`：保存/读取权重、优化器状态和随机状态，支持 epoch 边界续训。
+- `frequency_checkpoint.py`：v2完整状态/契约检查、步边界恢复和嵌入统计独立推理。
 - `evaluation.py` / `reporting.py`：共用验证与可选分组指标计算。
 - `provenance.py`：随训练结果记录代码身份，便于复现。
+- `validation_population.py` / `.json`：固定发布val身份与完整覆盖/正式选模门槛。
+- `prediction.py`：完整raw-dB图/manifest及严格模板导出；`diagnostics.py` / `benchmark.py`：固定配对图与两种推理成本。
+- `audit.py`：原版三入口及数据/模板只读审计。
 
-默认 AdamW、学习率 3e-4、权重衰减 1e-4、余弦调度、MAE、20 轮、batch 16、seed 42。
+旧profile默认 AdamW、学习率 3e-4、权重衰减 1e-4、余弦调度、MAE、20轮、batch16、seed42。
+B/C改用严格原始dB MSE，JSON默认batch4，本次短训练batch2；其余共有超参数保持匹配。
 20 轮为初始预算，收敛情况需结合训练与验证曲线判断。验证在原始 dB 空间进行，各频段先累计有效像素误差，
 再计算 RMSE/MAE；两频 RMSE 等权平均用于选取 `best.pt`。
 
@@ -48,7 +54,9 @@
 
 以下是可执行命令，正式训练只由用户显式启动。真实B/C已在H100上各执行2+1步，
 记录见[模型说明](../docs/frequency_model.md)。下面首次运行命令适用于尚未分配账本的工程；
-已有本地smoke运行应使用恢复入口，不能清空账本来重跑。合成夹具承担故障注入与CPU逐位恢复测试。
+已有本地smoke账本不能清空重跑。只有原源码/配置/环境身份仍一致时才能使用优化恢复入口；
+保存的Round6 checkpoint与当前源码摘要不同，当前版本会拒绝直接续训，但独立推理仍兼容。
+下列恢复示例针对同版本新建状态。合成夹具承担故障注入与CPU逐位恢复测试。
 
 ```bash
 # 默认check，不访问训练数据或GPU，不创建run；配置可以单独检查。
@@ -58,12 +66,15 @@ python train.py --config configs/frequency_film.json --device cpu
 # 预算各50步/300训练秒；先完成当前epochs或先达到预算都停止。
 python train.py --config configs/geometry_residual.json --device cpu \
   --data-root /path/to/dataset --output-dir runs/geometry_residual_smoke \
-  --smoke --pause-after-steps 2
+  --batch-size 2 --num-workers 0 --threads 1 --seed 42 \
+  --smoke --max-steps 50 --max-seconds 300 --pause-after-steps 2
 python train.py --config configs/frequency_film.json --device cpu \
   --data-root /path/to/dataset --output-dir runs/frequency_film_smoke \
-  --smoke --pause-after-steps 2
+  --batch-size 2 --num-workers 0 --threads 1 --seed 42 \
+  --smoke --max-steps 50 --max-seconds 300 --pause-after-steps 2
 
 # 恢复既有分配，不能增加原max-steps/max-seconds/epochs或改变输出目录。
+python train.py --resume runs/geometry_residual_smoke/last.pt --smoke --pause-after-steps 1
 python train.py --resume runs/frequency_film_smoke/last.pt --smoke --pause-after-steps 1
 
 # 正式全数据训练：只提供命令，不自动运行。固定总epochs和累计上限。
@@ -74,7 +85,7 @@ python train.py --resume runs/frequency_film_formal/last.pt --execute
 
 # v2评价从checkpoint读取归一化；去掉max-per-band请求完整4660项评价。
 python evaluate.py --checkpoint runs/frequency_film_smoke/last.pt --device cpu \
-  --max-per-band 2 --output reports/frequency_film/subset_eval.json
+  --data-root /path/to/dataset --max-per-band 1 --output reports/frequency_film/subset_eval.json
 ```
 
 `--max-steps`/`--max-seconds`可在首次运行时降低分配；smoke不能超过每模型50步/300秒。
