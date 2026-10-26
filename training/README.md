@@ -114,4 +114,44 @@ smoke验证固定single/multi子集且永远不写best.pt；正式模式在epoch
 合成夹具的全遍历也不能选择正式best。
 
 `frequency_checkpoint.load_inference`可在没有训练标签和外部统计文件时独立构造模型及
-val/test输入视图。图像文件输出与模板导出CLI属于下一实施任务；隐藏test未提供时不会改用val冒充test。
+val/test输入视图。隐藏test未提供时不会改用val冒充test。
+
+## 无标签完整图与模板导出
+
+`predict.py`从v2权重的嵌入统计恢复输入适配器。只读取metadata、index和DEM，
+不打开或检查PL/mask，不进行拟合或优化；默认CPU，也支持`--device cuda:0`。
+使用FP32、关闭AMP和TF32，在eval/inference_mode下输出完整原始dB图，不裁剪或套mask。
+输入使用显式`--split`；本地隐藏test输入尚未提供，缺失时明确报错。
+
+```bash
+# 现有smoke权重的固定single/multi val功能检查；去掉sample-ids则遍历所选split。
+python predict.py --checkpoint runs/frequency_film_smoke/last.pt \
+  --data-root /path/to/dataset --split val --device cuda:0 --batch-size 2 \
+  --sample-ids 00016_00 00124_00 --output-dir reports/frequency_film/maps_c
+
+# 独立导出已保存的图，不加载模型或数据。模板涉及的每个身份必须已预测。
+python predict.py --manifest reports/frequency_film/maps_c/manifest.json \
+  --template /path/to/small_template.csv --csv reports/frequency_film/export_c.csv
+
+# 对公开800000行格式板提供同一接口（本次没有执行全模板模型预测）。
+python predict.py --checkpoint runs/frequency_film_smoke/last.pt \
+  --data-root /path/to/dataset --split val --device cuda:0 \
+  --output-dir reports/frequency_film/all_val_maps --template /path/to/dataset/sample_submission.csv
+```
+
+每图为`maps/00000000.npy`等安全编号路径、float32 `(1,256,256)`，`manifest.json`保存
+sample_id、band/精确Hz、单位/维度/C-order、图SHA256、checkpoint SHA256、归一化ID、
+输入身份、代码及精度设置。只有全部图完成并再次验证输入/权重身份后才发布manifest；
+异常中断的目录可能有部分图，但没有可供独立导出的完成清单。已有目录/文件拒绝覆盖，
+所有输出必须位于data-root外；重试使用新的输出目录，保留原失败证据。
+
+`--template`可随预测一起使用，默认CSV为输出目录中的`predictions.csv`，也可指定`--csv`。
+导出校验全部图的身份、覆盖、SHA256、维度/类型/有限值和安全相对路径。
+模板必须是`ID,PL`两列，按前缀`pl415_`/`pl58_`及最后一个下划线拆分，保留sample_id中的
+下划线；像素索引为0至65535的规范十进制整数，按C-order查图，逐行保留原ID和顺序。
+模板PL列只是占位，绝不当作预测值。重复/未知ID、缺图、非法像素或损坏图均失败，
+CSV完成后独占发布。映射校验逐图读取，导出最多缓存四张映射图。
+
+预测图无mask地包含全部65536个像素；这些完整图并不表示隐藏test成绩。
+固定val的20行乱序小模板属于功能集成检查，既有800000行审计属于公开格式检查，
+两者都不代表比赛提交或排名。正式模型应替换为自己完整训练得到的checkpoint。

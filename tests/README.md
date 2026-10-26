@@ -25,8 +25,16 @@ Model tests cover common initialization, identity FiLM, mixed-frequency/batch-1
 256² output, conditional sensitivity and projection-then-MLP gradients using
 synthetic tensors. Factory tests run all three models on label-free fixtures,
 exercise ablations and reject unsafe legacy training dispatch. Audit tests keep
-required checks as failures when Dataset construction fails. Export checks will
-be added alongside that implementation.
+required checks as failures when Dataset construction fails.
+
+`test_frequency_prediction.py` exercises the public input-only prediction CLI after
+removing all labels/masks and external normalization, with label stat/open forbidden.
+Saved full maps and ordered CSV are checked independently with asymmetric row/column
+values, signed values, underscore-containing sample IDs and shuffled templates.
+Negative cases reject duplicate/missing identities, invalid pixels, damaged maps,
+unsafe paths, overlapping outputs, invalid selections and unavailable test inputs.
+Non-finite network output cannot publish a manifest; FP32/TF32 settings are restored
+even on failure. Standalone export produces the same CSV without loading a model.
 
 Strict-loss cases distinguish per-band pixel weighting from pooled/per-sample
 averages, preserve gradients with invalid NaN/Inf values, skip missing bands and

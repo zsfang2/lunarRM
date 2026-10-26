@@ -14,7 +14,7 @@ def code_identity():
     paths = sorted([*(p for folder in ("data", "models", "training")
                       for p in (PROJECT_ROOT / folder).glob("*.py")),
                     *PROJECT_ROOT.glob("configs/*.json"), PROJECT_ROOT / "train.py",
-                    PROJECT_ROOT / "evaluate.py", PROJECT_ROOT / "run_train.sh",
+                    PROJECT_ROOT / "evaluate.py", PROJECT_ROOT / "predict.py", PROJECT_ROOT / "run_train.sh",
                     PROJECT_ROOT / "training/validation_population.json"])
     result["source_sha256"] = {str(p.relative_to(PROJECT_ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
                                for p in paths}

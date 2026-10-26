@@ -72,4 +72,13 @@ batch 2、seed 42、workers 0。固定train为`00000_00`/`00007_00`，val为`000
 输入身份、参数/FiLM变化、消费游标、预算、指标和预测数组。共享账本已分配，不能删除重跑；
 smoke没有生成best.pt。这里的训练秒数不是单图推理延迟；配对图、模型大小和正式计时仍待完成。
 
+公共`predict.py`已用这两个现有checkpoint完成固定val输入专用预测：每方法4张完整
+float32 `(1,256,256)` raw-dB图，附身份/哈希/精度清单；每方法20行乱序小模板按C-order
+逐行核对，独立manifest导出与预测时导出的CSV完全相同。FP32、AMP/TF32关闭后，
+8张图与先前保存的GPU无标签预测最大差0 dB。证据为
+`reports/frequency_film/round7_prediction_final/complete.json`，此前68项训练/预算产物哈希未变。
+这次没有增加优化，没有执行全800000行模型预测、隐藏test或上传提交。
+首次对照因cuDNN默认TF32设置不同出现最大0.002991 dB差异，已统一精度并保留失败产物；
+不将该差异解释为模型改善。公共命令与输出约定见[预测说明](../training/README.md#无标签完整图与模板导出)。
+
 数据单位/归一化细节见[data/README.md](../data/README.md)，测试命令见[tests/README.md](../tests/README.md)。
