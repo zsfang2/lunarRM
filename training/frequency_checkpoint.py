@@ -34,9 +34,21 @@ def validate_format(state):
         raise ValueError("not a version 2 frequency checkpoint")
     required = {"normalization", "contract", "model", "optimizer", "scheduler", "scaler", "rng",
                 "epoch", "global_step", "total_consumed", "consecutive_skips", "sampler", "budget",
-                "execution", "data_identity", "code_identity", "validation", "best_metric", "history"}
+                "execution", "data_identity", "code_identity", "validation", "best_metric", "history",
+                "pending", "finalized"}
     if required - state.keys():
         raise ValueError("incomplete step checkpoint")
+    pending = state["pending"]
+    if type(state["finalized"]) is not bool or (state["finalized"] and pending is not None):
+        raise ValueError("invalid finalized checkpoint state")
+    if pending is not None:
+        if (not isinstance(pending, dict) or set(pending) != {"kind", "reason", "evaluated", "write_best", "select_best"}
+                or pending["kind"] not in ("epoch", "final")
+                or any(type(pending[k]) is not bool for k in ("evaluated", "write_best", "select_best"))
+                or (pending["write_best"] and (not pending["evaluated"] or not pending["select_best"]))
+                or (pending["evaluated"] and state["validation"] is None)
+                or (pending["select_best"] and state["execution"]["mode"] != "execute")):
+            raise ValueError("invalid pending finalization state")
     cfg = resolve_config(overrides=state["config"])
     norm = FrozenNormalization(state["normalization"])
     if state["contract"] != input_output_contract(cfg, norm):

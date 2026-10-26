@@ -44,3 +44,10 @@ and v2 inference after removing labels and the external normalization file.
 Spawn-worker prefetch tests compare the resumed sequence to the consumed prefix;
 they require local IPC socket permission. These optimizations are fixture tests,
 not evidence of real-data B/C smoke training. All real data remains read-only.
+
+Fault-injection regressions interrupt empty-epoch/exhausted validation, evaluation
+completion, before/after best publication and final reporting. Resumes finish
+pending work before optimization, preserve the minimum best score and never spin
+on an empty loader. A separate interruption between checkpoint and ledger commits
+must remain fail-closed. Controlled coverage-valid scores in these tests are
+synthetic bookkeeping inputs, not measurements on official validation data.

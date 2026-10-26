@@ -46,8 +46,9 @@
 
 ## B/C受预算执行与步恢复
 
-以下是可执行命令，正式训练只由用户显式启动。真实B/C短训练证据仍待后续task9完成；
-当前恢复与预算验证使用合成256²夹具，不是实际比赛成绩。
+以下是可执行命令，正式训练只由用户显式启动。真实B/C已在H100上各执行2+1步，
+记录见[模型说明](../docs/frequency_model.md)。下面首次运行命令适用于尚未分配账本的工程；
+已有本地smoke运行应使用恢复入口，不能清空账本来重跑。合成夹具承担故障注入与CPU逐位恢复测试。
 
 ```bash
 # 默认check，不访问训练数据或GPU，不创建run；配置可以单独检查。
@@ -91,7 +92,12 @@ smoke只使用仓库固定`reports/frequency_film/smoke_budget.json`；`--budget
 当前在途batch允许完成，超时部分单列`budget.overrun_seconds`；达到上限后不启动新batch。
 配置/数据/模型准备、验证和checkpoint保存开销单独写`result.json`的overhead，
 不把它们称为网络训练时间。每个完整消费边界原子保存last.pt，再提交带文件SHA256的账本；
-两文件之间崩溃或运行中异常会留下running状态并拒绝自动续训，不回滚或退款。
+优化器更新或checkpoint/账本提交事务中断会留下running状态并拒绝自动续训，不回滚或退款。
+已经提交的batch边界则保存pending评价/选模状态：验证中断可恢复补做，
+评价结果与best决定先写last.pt再发布best.pt，重复发布使用相同权重和分数。
+空epoch的no_progress决定立即持久化，恢复不创建空训练循环。
+预算/epochs耗尽时仍补完pending工作；最终checkpoint先记finalized，再写可重复生成的result.json，
+报告写入中断也能补齐，全程不重复优化。非优化工作恢复不增加已消费游标或预算步骤。
 正常安全停机后可重启；耗尽预算、无进展或已完成epochs的重启不执行任何新更新。
 
 v2包含权重、AdamW/余弦/AMP、CPU/Python/NumPy及实际CUDA训练时的CUDA RNG、

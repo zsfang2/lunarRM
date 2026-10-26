@@ -106,6 +106,7 @@ def train_frequency(cfg, *, mode, max_steps=None, max_seconds=None, budget_file=
     scaler = torch.amp.GradScaler("cuda", enabled=cfg.amp)
     step, consumed, consecutive = 0, 0, 0
     history, best_metric, validation = [], None, None
+    pending, finalized = None, False
     if state:
         model.load_state_dict(state["model"], strict=True)
         optimizer.load_state_dict(state["optimizer"])
@@ -113,6 +114,7 @@ def train_frequency(cfg, *, mode, max_steps=None, max_seconds=None, budget_file=
         scaler.load_state_dict(state["scaler"])
         step, consumed, consecutive = state["global_step"], state["total_consumed"], state["consecutive_skips"]
         history, best_metric, validation = state["history"], state["best_metric"], state["validation"]
+        pending, finalized = state["pending"], state["finalized"]
         restore_rng(state["rng"])
     else:
         random.seed(cfg.seed)
@@ -127,9 +129,7 @@ def train_frequency(cfg, *, mode, max_steps=None, max_seconds=None, budget_file=
         ledger.attach(cfg.experiment, output, max_steps, max_seconds,
                       resume=state["budget"] if state else None, checkpoint=cfg.resume)
         previous_training_seconds = ledger.record["seconds"]
-        if state and (ledger.stop_reason() or consecutive >= max_skips or sampler.epoch >= cfg.epochs or
-                      state["stop_reason"] == "no_progress"):
-            return state
+        latest = state
         if not state:
             ledger.begin()  # Reserve allocation before the first run-directory write.
             output.mkdir(parents=True, exist_ok=False)
@@ -149,16 +149,23 @@ def train_frequency(cfg, *, mode, max_steps=None, max_seconds=None, budget_file=
                     "contract": input_output_contract(cfg, train_set.normalization),
                     "data_identity": {"train": data_identity(train_set), "val": data_identity(val_set)},
                     "code_identity": code, "validation": validation, "best_metric": best_metric,
-                    "stop_reason": reason, "history": history, "torch_version": str(torch.__version__),
+                    "stop_reason": reason, "pending": pending, "finalized": finalized,
+                    "history": history, "torch_version": str(torch.__version__),
                     "threads": torch.get_num_threads(), "invocation_overhead": overhead.copy()}
 
         def save(reason):
+            nonlocal latest
             start = time.monotonic()
             result = snapshot(reason)
             atomic_save(result, output / "last.pt")
             ledger.commit(output / "last.pt")
             overhead["checkpoint_seconds"] += time.monotonic()-start
+            latest = result
             return result
+
+        def control_save(reason):
+            ledger.begin()
+            return save(reason)
 
         def evaluate():
             start = time.monotonic()
@@ -169,13 +176,60 @@ def train_frequency(cfg, *, mode, max_steps=None, max_seconds=None, budget_file=
             overhead["validation_seconds"] += time.monotonic()-start
             return result
 
+        def stopped():
+            # A full cursor without an epoch increment is a terminal empty epoch.
+            if consecutive >= max_skips or not len(sampler):
+                return "no_progress"
+            return ledger.stop_reason() or ("epochs" if sampler.epoch >= cfg.epochs else None)
+
+        def write_report(result):
+            invocation_wall = time.monotonic()-setup_start
+            accounted = sum(v for k, v in overhead.items() if k != "other_seconds")
+            overhead["other_seconds"] = max(0., invocation_wall - accounted -
+                                            (ledger.record["seconds"] - previous_training_seconds))
+            atomic_json({"stop_reason": result["stop_reason"], "global_step": step,
+                         "total_consumed": consumed, "budget": result["budget"],
+                         "validation": result["validation"], "overhead": overhead,
+                         "invocation_wall_seconds_before_report_write": invocation_wall}, output / "result.json")
+
+        def finish_pending():
+            nonlocal pending, finalized, validation, best_metric
+            if not pending:
+                return
+            reason = pending["reason"] or "epoch_boundary"
+            if not pending["evaluated"]:
+                validation = evaluate()
+                pending = {**pending, "evaluated": True}
+                if pending["select_best"] and validation["scope"] == "full":
+                    score = selection_score(validation, require_official=True)
+                    if best_metric is None or score < best_metric:
+                        best_metric = score
+                        pending["write_best"] = True
+                # Persist the decision BEFORE publishing best. Recovery repeats the
+                # same write with the same weights, without forgetting the minimum.
+                control_save(reason)
+            if pending["write_best"]:
+                atomic_save(snapshot("official_best"), output / "best.pt")
+            finalized = pending["kind"] == "final"
+            pending = None
+            control_save(reason)
+            if finalized:
+                write_report(latest)  # May be repeated from the finalized checkpoint.
+
+        was_pending_final = pending is not None and pending["kind"] == "final"
+        finish_pending()
+        if finalized:
+            write_report(latest)
+            if was_pending_final or stopped():
+                return latest
+
         reason = None
         while reason is None:
-            reason = (ledger.stop_reason() or ("no_progress" if consecutive >= max_skips else None) or
-                      ("epochs" if sampler.epoch >= cfg.epochs else None) or
-                      ("paused" if pause_after_steps is not None and invocation_steps >= pause_after_steps else None))
+            reason = stopped() or ("paused" if pause_after_steps is not None and
+                                   invocation_steps >= pause_after_steps else None)
             if reason:
                 break
+            finalized = False
             train_set.set_epoch(sampler.epoch)
             loader = DataLoader(train_set, batch_sampler=sampler, num_workers=cfg.num_workers,
                                 generator=torch.Generator().manual_seed(cfg.seed + sampler.epoch),
@@ -230,30 +284,24 @@ def train_frequency(cfg, *, mode, max_steps=None, max_seconds=None, budget_file=
                     else:
                         # An entirely skipped epoch cannot advance the LR schedule.
                         reason = "no_progress"
-                save("batch_boundary")
-                if epoch_complete:
-                    if mode == "execute":
-                        validation = evaluate()
-                        # Synthetic data remains valid for testing, never formal best.
-                        if validation["scope"] == "full":
-                            score = selection_score(validation, require_official=True)
-                            if best_metric is None or score < best_metric:
-                                best_metric = score
-                                atomic_save(snapshot("official_best"), output / "best.pt")
+                reason = reason or stopped() or ("paused" if pause_after_steps is not None and
+                                                  invocation_steps >= pause_after_steps else None)
+                if reason or (epoch_complete and mode == "execute"):
+                    pending = {"kind": "final" if reason else "epoch", "reason": reason,
+                               "evaluated": False, "write_best": False,
+                               "select_best": epoch_complete and mode == "execute"}
+                save(reason or "batch_boundary")
+                finish_pending()
+                if epoch_complete or reason:
                     break
             del iterator, loader
         _live_inputs(train_set)
         _live_inputs(val_set)
-        validation = evaluate()
-        ledger.begin()  # Hash/ledger update is also a protected transaction.
-        result = save(reason)
-        invocation_wall = time.monotonic()-setup_start
-        overhead["other_seconds"] = max(0., invocation_wall - sum(overhead.values()) -
-                                        (ledger.record["seconds"] - previous_training_seconds))
-        atomic_json({"stop_reason": reason, "global_step": step, "total_consumed": consumed,
-                     "budget": ledger.snapshot(), "validation": validation, "overhead": overhead,
-                     "invocation_wall_seconds_before_report_write": invocation_wall},
-                    output / "result.json")
+        if not finalized:
+            pending = {"kind": "final", "reason": reason, "evaluated": False,
+                       "write_best": False, "select_best": False}
+            control_save(reason)
+            finish_pending()
         print(f"{cfg.experiment}: {reason}; steps={step}, consumed={consumed}, "
               f"training_seconds={ledger.record['seconds']:.3f}", flush=True)
-        return result
+        return latest

@@ -243,3 +243,111 @@ def test_workers_resume_consumed_not_prefetched():
     loader = DataLoader(ds, batch_sampler=restored, num_workers=1,
                         multiprocessing_context="spawn", timeout=30)
     assert [batch[0].tolist() for batch in loader] == expected[1:]
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_interrupted_terminal_validation_is_recovered(data_root, tmp_path, monkeypatch, empty):
+    import numpy as np
+    import training.frequency_engine as engine
+    from training.checkpoint import read_checkpoint
+    if empty:
+        for path in data_root.glob("train_mask*.npy"):
+            np.save(path, np.zeros_like(np.load(path)))
+    cfg = configuration(data_root, tmp_path)
+    options = dict(mode="execute", max_steps=5 if empty else 1, max_seconds=120, max_skips=10)
+    original_evaluate = engine.evaluate_model
+    def interrupt(*args, **kwargs):
+        raise RuntimeError("injected evaluation interruption")
+    monkeypatch.setattr(engine, "evaluate_model", interrupt)
+    with pytest.raises(RuntimeError, match="injected"):
+        engine.train_frequency(cfg, **options)
+    saved = read_checkpoint(Path(cfg.output_dir) / "last.pt")
+    if empty:
+        assert saved["stop_reason"] == "no_progress"
+    monkeypatch.setattr(engine, "evaluate_model", original_evaluate)
+    def no_training_loader(*args, **kwargs):
+        pytest.fail("terminal recovery constructed a training loader")
+    monkeypatch.setattr(engine, "DataLoader", no_training_loader)
+    recovered = engine.train_frequency(replace(cfg, resume=cfg.output_dir + "/last.pt"), **options)
+    assert recovered["validation"] is not None
+    assert (Path(cfg.output_dir) / "result.json").exists()
+    for key in ("global_step", "total_consumed", "epoch", "model", "optimizer", "scheduler", "sampler"):
+        assert_tree_equal(saved[key], recovered[key])
+
+
+@pytest.mark.parametrize("fault", ["evaluated", "before_best", "after_best", "before_report", "after_report"])
+def test_finalization_faults_keep_best_and_resume_without_updates(data_root, tmp_path, monkeypatch, fault):
+    import training.frequency_engine as engine
+    from training.checkpoint import read_checkpoint
+    from training.validation_population import load_population, classify_coverage
+    population = load_population()
+    pairs = [(b, sid) for b in population["bands"] for sid in population["sample_ids"]]
+    coverage = classify_coverage(pairs, population["source_sha256"], limited=False)
+    scores = [10.]
+    def evaluate(*args, **kwargs):
+        report = {**coverage, "items_seen": 4660, "items_expected": 4660, "equal_band_rmse_db": scores[0]}
+        if fault == "evaluated" and not fired:
+            fired.append(True)
+            raise RuntimeError("injected interruption after evaluation before persistence")
+        return report
+    monkeypatch.setattr(engine, "evaluate_model", evaluate)
+    cfg = replace(configuration(data_root, tmp_path), batch_size=4)
+    options = dict(mode="execute", max_steps=2, max_seconds=120)
+    save, write = engine.atomic_save, engine.atomic_json
+    fired = []
+    def saving(state, path):
+        is_best = Path(path).name == "best.pt"
+        if not fired and fault == "before_best" and is_best:
+            fired.append(True)
+            raise RuntimeError("injected persistence interruption")
+        save(state, path)
+        if not fired and fault == "after_best" and is_best:
+            fired.append(True)
+            raise RuntimeError("injected persistence interruption")
+    def writing(value, path):
+        if not fired and fault == "before_report" and Path(path).name == "result.json":
+            fired.append(True)
+            raise RuntimeError("injected report interruption")
+        write(value, path)
+        if not fired and fault == "after_report" and Path(path).name == "result.json":
+            fired.append(True)
+            raise RuntimeError("injected report interruption")
+    monkeypatch.setattr(engine, "atomic_save", saving)
+    monkeypatch.setattr(engine, "atomic_json", writing)
+    with pytest.raises(RuntimeError, match="injected"):
+        engine.train_frequency(cfg, **options)
+    assert fired
+    # Faults are outside the indivisible checkpoint/ledger commit window.
+    checkpoint = Path(cfg.output_dir) / "last.pt"
+    before = read_checkpoint(checkpoint)
+    scores[0] = 20.
+    monkeypatch.setattr(engine, "atomic_save", save)
+    monkeypatch.setattr(engine, "atomic_json", write)
+    final = engine.train_frequency(replace(cfg, resume=str(checkpoint)), **options)
+    assert final["global_step"] == 2 and final["total_consumed"] == 2
+    best = read_checkpoint(Path(cfg.output_dir) / "best.pt")
+    # If evaluation wasn't persisted, repeat it; otherwise retain committed minimum 10.
+    assert best["best_metric"] == (20. if fault == "evaluated" else 10.)
+    assert final["best_metric"] == best["best_metric"]
+    assert final["validation"] is not None and (Path(cfg.output_dir) / "result.json").is_file()
+    if fault in ("before_report", "after_report"):
+        assert_tree_equal(before["optimizer"], final["optimizer"])
+
+
+def test_optimizer_checkpoint_interruption_stays_fail_closed(data_root, tmp_path, monkeypatch):
+    import training.frequency_engine as engine
+    cfg = configuration(data_root, tmp_path)
+    save = engine.atomic_save
+    calls = []
+    def interrupted(state, path):
+        save(state, path)
+        calls.append(True)
+        raise RuntimeError("injected checkpoint-to-ledger interruption")
+    monkeypatch.setattr(engine, "atomic_save", interrupted)
+    with pytest.raises(RuntimeError, match="injected"):
+        engine.train_frequency(cfg, mode="execute", max_steps=2, max_seconds=120)
+    assert calls
+    monkeypatch.setattr(engine, "atomic_save", save)
+    with pytest.raises(ValueError, match="unsafe"):
+        engine.train_frequency(replace(cfg, resume=cfg.output_dir + "/last.pt"),
+                               mode="execute", max_steps=2, max_seconds=120)
