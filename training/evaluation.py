@@ -16,6 +16,8 @@ def evaluation_indices(dataset, max_per_band=None):
 
 def evaluate_model(model, dataset, *, batch_size=16, device="cpu", num_workers=0, max_per_band=None,
                    grouped=False, coverage_edges=(0.5, 0.9), progress_desc="Val"):
+    if not getattr(dataset, "has_supervision", True):
+        raise ValueError("evaluation requires supervision; input-only data supports prediction only")
     if dataset.split != "val" or dataset.augment:
         raise ValueError("evaluation requires unaugmented fixed val data")
     if type(batch_size) is not int or batch_size < 1 or type(num_workers) is not int or num_workers < 0:

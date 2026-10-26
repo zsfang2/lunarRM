@@ -15,7 +15,8 @@ from data.features import BAND_FREQUENCIES_HZ, FEATURE_VERSION, fspl_db, geometr
 from data.cache import FeatureCache, cache_key
 from data.transforms import augment_code, normalize_height, normalize_pathloss, spatial_transform
 from data.storage import (BANDS, GRID, file_identity, open_array, read_index,
-                      split_paths, validate_index_rows)
+                      split_paths, validate_index_rows, InputArrayStore)
+from data.geometry import GEOMETRY_CHANNELS, physical_geometry
 
 
 class LunarDataset(Dataset):
@@ -208,6 +209,100 @@ class LunarDataset(Dataset):
                 "index_row": row_idx, "hm_row": hm_row, "tx_index": int(row["tx_index"]),
                 "group": row["group"], "tx_row": r, "tx_col": c,
                 "original_tx_row": original_r, "original_tx_col": original_c}
+
+
+class LunarInputDataset(Dataset):
+    """Label-free raw geometric inputs for the frequency-conditioned models.
+
+    `raw_geometry` contains six *unnormalized* channels; frequency is explicit
+    in Hz and ln(Hz/1e9). Normalization belongs to the model input adapter and
+    is never fitted implicitly by reading this dataset.
+    """
+
+    has_supervision = False
+    geometry_names = GEOMETRY_CHANNELS
+
+    def __init__(self, root, split="train", bands=BANDS, *, augment=False, seed=42):
+        if augment and split != "train":
+            raise ValueError("spatial augmentation is only allowed for train")
+        self.bands = tuple(bands)
+        if not self.bands or len(set(self.bands)) != len(self.bands) or set(self.bands) - set(BANDS):
+            raise ValueError("bands must be a nonempty unique sequence of 415/58")
+        augment_code(seed, 0, "validate_seed", "415")
+        self.root, self.split = Path(root).resolve(), split
+        self.augment, self.seed = augment, seed
+        self.metadata = json.loads((self.root / "metadata.json").read_text())
+        if self.metadata.get("grid") != list(GRID):
+            raise ValueError("expected official 256x256 grid")
+        if self.metadata.get("bands_hz") != BAND_FREQUENCIES_HZ or self.metadata.get("resolution_m_per_px") != 1:
+            raise ValueError("expected official frequencies and metre grid spacing")
+        simulation = self.metadata.get("simulation", {})
+        self.geometry_config = {"spacing_m": self.metadata["resolution_m_per_px"],
+                                "tx_agl_m": simulation.get("tx_height_m_agl", 3.0),
+                                "rx_agl_m": simulation.get("rx_height_m_agl", 1.0),
+                                "min_distance_m": 1e-3}
+        physical_geometry(np.zeros((1, 1)), (0, 0), **self.geometry_config)
+        self.store = InputArrayStore(self.root, split)
+        self.rows = self.store.rows
+        self.input_identity = self.store.input_identity
+        self._epoch = multiprocessing.get_context("spawn").Value("q", 0)
+
+    def __len__(self):
+        return len(self.rows) * len(self.bands)
+
+    def set_epoch(self, epoch):
+        if type(epoch) is not int or epoch < 0:
+            raise ValueError("epoch must be a nonnegative integer")
+        self._epoch.value = epoch
+
+    def _supervision(self, band, row_index):
+        return {}
+
+    def __getitem__(self, index):
+        if index < 0:
+            index += len(self)
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        band_idx, row_idx = divmod(index, len(self.rows))
+        band, row = self.bands[band_idx], self.rows[row_idx]
+        r, c = int(row["tx_row"]), int(row["tx_col"])
+        dem = np.array(self.store.array("hm")[int(row["hm_row"])], dtype=np.float32, copy=True)
+        tx_map = np.zeros(GRID, dtype=np.float32)
+        tx_map[r, c] = 1
+        arrays = {"raw_dem_m": dem, "tx_map": tx_map, **self._supervision(band, row_idx)}
+        code = augment_code(self.seed, self._epoch.value, row["sample_id"], band) if self.augment else 0
+        if code:
+            arrays = {name: spatial_transform(value, code) for name, value in arrays.items()}
+        r, c = (int(v) for v in np.argwhere(arrays["tx_map"] == 1)[0])
+        geometry = physical_geometry(arrays["raw_dem_m"], (r, c), **self.geometry_config)
+        return {**{name: torch.from_numpy(value[None]) for name, value in arrays.items()},
+                "raw_geometry": torch.from_numpy(geometry["channels"]),
+                "distance_m": torch.from_numpy(geometry["distance_m"][None]),
+                "frequency_hz": BAND_FREQUENCIES_HZ[band],
+                "log_frequency": float(np.log(BAND_FREQUENCIES_HZ[band] / 1e9)),
+                "sample_id": row["sample_id"], "terrain_id": row["terrain_id"],
+                "band": band, "split": self.split, "index_row": row_idx,
+                "hm_row": int(row["hm_row"]), "tx_index": int(row["tx_index"]), "group": row["group"],
+                "tx_row": r, "tx_col": c, "original_tx_row": int(row["tx_row"]),
+                "original_tx_col": int(row["tx_col"]), "augmentation_code": code}
+
+
+class LunarGeometryDataset(LunarInputDataset):
+    """Supervised view layered on label-free geometry; labels remain raw dB."""
+
+    has_supervision = True
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.store.attach_supervision(self.bands)
+        self.supervision_identity = self.store.supervision_identity
+
+    def _supervision(self, band, row_index):
+        target = np.array(self.store.array(f"pl{band}")[row_index], dtype=np.float32, copy=True)
+        mask = np.unpackbits(self.store.array(f"mask{band}")[row_index], bitorder="big").reshape(GRID).astype(bool)
+        if not np.isfinite(target[mask]).all():
+            raise ValueError(f"non-finite valid target: {self.split}/{self.rows[row_index]['sample_id']}/{band}")
+        return {"target_db": target, "training_target_db": target.copy(), "valid_mask": mask}
 
 
 def dataset_from_config(cfg, split, *, augment=False, need_los=False):

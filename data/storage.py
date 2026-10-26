@@ -2,6 +2,7 @@
 
 import csv
 import hashlib
+import os
 from pathlib import Path
 
 import numpy as np
@@ -74,3 +75,90 @@ def validate_index_rows(rows, terrain_count, errors, split):
     if set(hm_to_terrain) != set(range(terrain_count)):
         errors.append(f"{split}: hm_row coverage does not match heightmaps")
     return terrains
+
+
+class InputArrayStore:
+    """Read-only input storage; supervision is attached explicitly by its caller.
+
+    Both bands address the same index row. Optional legacy per-band path columns
+    are identity assertions only, never alternate sources for consolidated data.
+    Input identity excludes PL/masks, permitting independent inference loading.
+    """
+
+    def __init__(self, root, split):
+        self.root, self.split = Path(root).resolve(), split
+        self.paths = split_paths(self.root, split)
+        self.rows = read_index(self.paths["index"])
+        self._arrays, self._pid = {}, os.getpid()
+        hm = open_array(self.paths["hm"])
+        if hm.ndim != 3 or hm.shape[1:] != GRID or hm.dtype != np.dtype("float32"):
+            raise ValueError("hm: expected (terrains,256,256) float32")
+        errors = []
+        terrains = validate_index_rows(self.rows, len(hm), errors, split)
+        tx_keys, groups = set(), {}
+        for i, row in enumerate(self.rows):
+            try:
+                tx_index = int(row["tx_index"])
+                key = (row["terrain_id"], tx_index)
+                if tx_index < 0 or key in tx_keys:
+                    errors.append(f"{split} row {i}: invalid/duplicate terrain TX identity")
+                tx_keys.add(key)
+                if row["sample_id"] != f"{row['terrain_id']}_{tx_index:02d}":
+                    errors.append(f"{split} row {i}: sample_id does not match terrain/TX identity")
+            except (ValueError, TypeError):
+                errors.append(f"{split} row {i}: invalid tx_index")
+            if row["group"] not in ("single", "multi") or groups.setdefault(row["terrain_id"], row["group"]) != row["group"]:
+                errors.append(f"{split} row {i}: invalid/inconsistent terrain group")
+            for band in BANDS:
+                if f"pl{band}" in row:
+                    path = Path(row[f"pl{band}"])
+                    if path.name != f"pl_{row['sample_id']}.npy" or path.parent.name != f"pl{band}":
+                        errors.append(f"{split} row {i}: mismatched band {band} identity")
+        sample_ids = {r["sample_id"] for r in self.rows}
+        for other in ("train", "val", "test"):
+            if other == split:
+                continue
+            try:
+                other_paths = split_paths(self.root, other)
+            except FileNotFoundError:
+                continue
+            other_rows = read_index(other_paths["index"])
+            if terrains & {r["terrain_id"] for r in other_rows} or sample_ids & {r["sample_id"] for r in other_rows}:
+                errors.append(f"{split}/{other}: terrain/sample overlap")
+        if errors:
+            raise ValueError("; ".join(errors[:10]))
+        self.input_identity = {"split": split, "files": {
+            "metadata.json": file_identity(self.root / "metadata.json", content_hash=True),
+            str(self.paths["index"].relative_to(self.root)): file_identity(self.paths["index"], content_hash=True),
+            str(self.paths["hm"].relative_to(self.root)): self._array_identity("hm", hm)}}
+        self.supervision_identity = {"split": split, "files": {}}
+        self._allowed = {"hm"}
+
+    def _array_identity(self, field, array):
+        return {**file_identity(self.paths[field]), "shape": list(array.shape), "dtype": str(array.dtype)}
+
+    def attach_supervision(self, bands):
+        if self.split == "test":
+            raise ValueError("test supervision is withheld")
+        for band in bands:
+            for kind in ("pl", "mask"):
+                field = f"{kind}{band}"
+                array = open_array(self.paths[field])
+                shape = (len(self.rows), 8192) if kind == "mask" else (len(self.rows), *GRID)
+                dtype = np.dtype("uint8" if kind == "mask" else "float16")
+                if array.shape != shape or array.dtype != dtype:
+                    raise ValueError(f"{field}: expected {shape} {dtype}, got {array.shape} {array.dtype}")
+                self.supervision_identity["files"][str(self.paths[field].relative_to(self.root))] = self._array_identity(field, array)
+                self._allowed.add(field)
+
+    def array(self, field):
+        if field not in self._allowed:
+            raise ValueError(f"field {field!r} is not enabled for this storage view")
+        if self._pid != os.getpid():
+            self._arrays, self._pid = {}, os.getpid()
+        if field not in self._arrays:
+            self._arrays[field] = open_array(self.paths[field])
+        return self._arrays[field]
+
+    def __getstate__(self):
+        return {**self.__dict__, "_arrays": {}, "_pid": None}

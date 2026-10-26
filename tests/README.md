@@ -1,0 +1,18 @@
+# Frequency data and geometry checks
+
+Run from the repository root with an environment containing NumPy, PyTorch and pytest:
+
+```bash
+python -m pytest -q tests
+LUNAR_TEST_DATA_ROOT=/path/to/dataset python -B -m pytest -q tests
+```
+
+`test_frequency_contracts.py` checks raw metre geometry against independent formulas,
+including all D4 transforms and invalid configurations. `test_frequency_workflow.py`
+checks input-only reads, supervised masks/identity, malformed indices and legacy parity.
+The optional real-data cases compare eight train/val × single/multi × band items with
+the published loader without normalizing labels. An explicitly supplied invalid data
+root fails; only an unset root skips these two cases. Fixtures never write to that root.
+
+These checks currently cover the input and geometry layer; model/training/export
+checks will be added alongside those implementations.
