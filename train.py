@@ -31,6 +31,8 @@ def main(argv=None):
     parser.add_argument("--lr", type=float)
     parser.add_argument("--weight-decay", type=float)
     parser.add_argument("--amp", action="store_true", default=None)
+    parser.add_argument("--amp-dtype", choices=("float16", "bfloat16"),
+                        help="enable mixed precision with this dtype (frequency models)")
     parser.add_argument("--threads", type=int, default=1)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--execute", action="store_true", help="explicitly request training")
@@ -41,10 +43,14 @@ def main(argv=None):
     parser.add_argument("--budget-file")
     parser.add_argument("--pause-after-steps", type=int, help="save and pause this invocation without resetting allocation")
     parser.add_argument("--max-skips", type=int)
+    parser.add_argument("--save-every-steps", type=int,
+                        help="extra checkpoint interval in consumed batches; 0 saves at epoch/end only")
     args = vars(parser.parse_args(argv))
     explicit_execute = args.pop("execute")
     smoke = args.pop("smoke")
-    execution_options = {k: args.pop(k) for k in ("max_steps", "max_seconds", "budget_file", "pause_after_steps", "max_skips")}
+    execution_options = {k: args.pop(k) for k in ("max_steps", "max_seconds", "budget_file", "pause_after_steps", "max_skips", "save_every_steps")}
+    if args["amp_dtype"] is not None:
+        args["amp"] = True
     threads = args.pop("threads")
     execute = not args.pop("dry_run")
     path, experiment = args.pop("config"), args.pop("experiment")

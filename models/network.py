@@ -120,10 +120,12 @@ def forward_batch(model, batch, *, device=None):
     features = batch["features"]
     baseline = batch.get("baseline_db")
     if device is not None:
-        features = features.to(device)
-        baseline = baseline.to(device) if baseline is not None else None
+        features = features.to(device, non_blocking=True)
+        baseline = baseline.to(device, non_blocking=True) if baseline is not None else None
     if getattr(model, "model_kind", None) == "frequency_unet":
         frequency = batch.get("frequency_hz")
+        if device is not None and isinstance(frequency, torch.Tensor):
+            frequency = frequency.to(device, non_blocking=True)
         return model(features, baseline, frequency)
     return model(features, baseline)
 

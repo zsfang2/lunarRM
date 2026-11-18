@@ -334,23 +334,25 @@ def test_finalization_faults_keep_best_and_resume_without_updates(data_root, tmp
         assert_tree_equal(before["optimizer"], final["optimizer"])
 
 
-def test_optimizer_checkpoint_interruption_stays_fail_closed(data_root, tmp_path, monkeypatch):
+@pytest.mark.parametrize("fault_step", [0, 2])
+def test_formal_checkpoint_commit_interruption_recovers(data_root, tmp_path, monkeypatch, fault_step):
     import training.frequency_engine as engine
     cfg = configuration(data_root, tmp_path)
     save = engine.atomic_save
     calls = []
     def interrupted(state, path):
         save(state, path)
-        calls.append(True)
-        raise RuntimeError("injected checkpoint-to-ledger interruption")
+        if state["global_step"] == fault_step:
+            calls.append(True)
+            raise RuntimeError("injected checkpoint-to-ledger interruption")
     monkeypatch.setattr(engine, "atomic_save", interrupted)
     with pytest.raises(RuntimeError, match="injected"):
         engine.train_frequency(cfg, mode="execute", max_steps=2, max_seconds=120)
     assert calls
     monkeypatch.setattr(engine, "atomic_save", save)
-    with pytest.raises(ValueError, match="unsafe"):
-        engine.train_frequency(replace(cfg, resume=cfg.output_dir + "/last.pt"),
-                               mode="execute", max_steps=2, max_seconds=120)
+    result = engine.train_frequency(replace(cfg, resume=cfg.output_dir + "/last.pt"),
+                                    mode="execute", max_steps=2, max_seconds=120)
+    assert result["global_step"] == 2
 
 
 def test_scaler_fallback_when_unified_api_is_absent(data_root, tmp_path, monkeypatch):
@@ -407,7 +409,7 @@ def test_supervised_checkpoint_rejects_changed_labels(data_root, tmp_path, monke
     assert not inputs.has_supervision and "target_db" not in inputs[0]
 
 
-def test_fp32_nonfinite_gradient_remains_unsafe(data_root, tmp_path, monkeypatch):
+def test_fp32_nonfinite_gradient_keeps_last_good_checkpoint(data_root, tmp_path, monkeypatch):
     import training.frequency_engine as engine
     original_build = engine.build_model
     def build(cfg):
@@ -419,7 +421,8 @@ def test_fp32_nonfinite_gradient_remains_unsafe(data_root, tmp_path, monkeypatch
     with pytest.raises(FloatingPointError, match="nonfinite parameter gradient"):
         engine.train_frequency(cfg, mode="execute", max_steps=1, max_seconds=120)
     ledger = json.loads(Path(cfg.output_dir + ".budget.json").read_text())
-    assert ledger["runs"][cfg.experiment]["status"] == "running"
+    assert ledger["runs"][cfg.experiment]["status"] == "ready"
+    assert ledger["runs"][cfg.experiment]["steps"] == 0
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="real CUDA FP16 GradScaler regression")
@@ -455,7 +458,7 @@ def test_amp_overflow_commits_scale_and_resumes_actual_updates(data_root, tmp_pa
     monkeypatch.setattr(engine, "build_model", build)
     monkeypatch.setattr(engine, "forward_batch", forward)
     monkeypatch.setattr(engine, "evaluate_model", lambda *a, **kw: {"scope": "synthetic"})
-    options = dict(mode="execute", max_steps=2, max_seconds=120)
+    options = dict(mode="execute", max_steps=2, max_seconds=120, save_every_steps=1)
     full = engine.train_frequency(cfg, **options)
     split_cfg = replace(cfg, output_dir=cfg.output_dir + "-interrupted")
     commit = engine.BudgetLedger.commit
@@ -502,3 +505,105 @@ def test_amp_overflow_commits_scale_and_resumes_actual_updates(data_root, tmp_pa
                                        **{**options, **limits})
         assert again["budget"] == terminal["budget"]
         assert again["scaler"] == terminal["scaler"]
+
+
+def fast_training(monkeypatch):
+    """Small model for storage/worker integration; real data pipeline and optimizer."""
+    import training.frequency_engine as engine
+    class Residual(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.bias = torch.nn.Parameter(torch.tensor(0.1))
+
+        def forward(self, features, baseline):
+            return baseline + self.bias
+    monkeypatch.setattr(engine, "build_model", lambda cfg: Residual())
+    monkeypatch.setattr(engine, "evaluate_model", lambda *a, **kw: {"scope": "synthetic"})
+    return engine
+
+
+@pytest.mark.parametrize("interval, expected", [(0, {0, 2, 3}), (1, {0, 1, 2, 3}), (2, {0, 2, 3})])
+def test_periodic_saves_avoid_batch_io(data_root, tmp_path, monkeypatch, interval, expected):
+    engine = fast_training(monkeypatch)
+    import training.budget as budget
+    cfg = configuration(data_root, tmp_path)
+    saved, writes = [], []
+    save, write = engine.atomic_save, budget.atomic_json
+    def saving(state, path):
+        saved.append(state["global_step"])
+        save(state, path)
+    def writing(value, path):
+        writes.append(value["runs"][cfg.experiment]["steps"])
+        write(value, path)
+    monkeypatch.setattr(engine, "atomic_save", saving)
+    monkeypatch.setattr(budget, "atomic_json", writing)
+    result = engine.train_frequency(cfg, mode="execute", max_steps=3, max_seconds=120,
+                                    save_every_steps=interval)
+    assert result["global_step"] == 3
+    assert set(saved) == set(writes) == expected
+
+
+def test_unsaved_updates_replay_from_last_checkpoint(data_root, tmp_path, monkeypatch):
+    engine = fast_training(monkeypatch)
+    from training.checkpoint import read_checkpoint
+    cfg = configuration(data_root, tmp_path)
+    options = dict(mode="execute", max_steps=3, max_seconds=120, save_every_steps=0)
+    full = engine.train_frequency(cfg, **options)
+    split = replace(cfg, output_dir=cfg.output_dir + "-crash")
+    forward, calls = engine.forward_batch, []
+    def interrupted(*args, **kwargs):
+        calls.append(True)
+        if len(calls) == 2:
+            raise RuntimeError("injected before unsaved second batch")
+        return forward(*args, **kwargs)
+    monkeypatch.setattr(engine, "forward_batch", interrupted)
+    with pytest.raises(RuntimeError, match="injected"):
+        engine.train_frequency(split, **options)
+    last = read_checkpoint(Path(split.output_dir) / "last.pt")
+    assert last["global_step"] == 0
+    monkeypatch.setattr(engine, "forward_batch", forward)
+    resumed = engine.train_frequency(replace(split, resume=split.output_dir + "/last.pt"), **options)
+    for key in ("model", "optimizer", "scheduler", "rng", "sampler"):
+        assert_tree_equal(full[key], resumed[key])
+
+
+def test_persistent_training_workers_match_serial_epochs(data_root, tmp_path, monkeypatch):
+    engine = fast_training(monkeypatch)
+    cfg = configuration(data_root, tmp_path)
+    options = dict(mode="execute", max_steps=4, max_seconds=120)
+    serial = engine.train_frequency(cfg, **options)
+    workers = replace(cfg, num_workers=1, output_dir=cfg.output_dir + "-workers")
+    loaders, original = [], engine.DataLoader
+    def loader(*a, **kw):
+        value = original(*a, **kw)
+        loaders.append(value)
+        return value
+    monkeypatch.setattr(engine, "DataLoader", loader)
+    parallel = engine.train_frequency(workers, **options)
+    assert len(loaders) == 1 and loaders[0].persistent_workers and loaders[0].prefetch_factor == 2
+    for key in ("model", "optimizer", "scheduler", "sampler"):
+        assert_tree_equal(serial[key], parallel[key])
+    assert [(x["samples"], x["augmentation"]) for x in serial["history"]] == [
+        (x["samples"], x["augmentation"]) for x in parallel["history"]]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA BF16 integration")
+def test_bfloat16_training_and_resume(data_root, tmp_path, monkeypatch):
+    if not torch.cuda.is_bf16_supported():
+        pytest.skip("BF16 unsupported")
+    engine = fast_training(monkeypatch)
+    cfg = replace(configuration(data_root, tmp_path), device="cuda:0", amp=True, amp_dtype="bfloat16")
+    monkeypatch.setattr(engine, "build_model", lambda cfg: torch.nn.Conv2d(1, 1, 1))
+    dtypes = []
+    def forward(model, batch, *, device):
+        baseline = batch["baseline_db"].to(device, non_blocking=True)
+        residual = model(torch.ones_like(baseline))
+        dtypes.append(residual.dtype)
+        return baseline + residual.float()
+    monkeypatch.setattr(engine, "forward_batch", forward)
+    options = dict(mode="execute", max_steps=2, max_seconds=120)
+    first = engine.train_frequency(cfg, pause_after_steps=1, **options)
+    resumed = engine.train_frequency(replace(cfg, resume=cfg.output_dir + "/last.pt"), **options)
+    assert dtypes == [torch.bfloat16, torch.bfloat16]
+    assert first["scaler"] == resumed["scaler"] == {}
+    assert resumed["global_step"] == 2

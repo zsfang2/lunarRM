@@ -23,8 +23,10 @@ B/C改用严格原始dB MSE，JSON默认batch4，本次短训练batch2；其余�
 比较模型时保持训练预算和 seed 一致，每次使用独立输出目录。固定物理特征随数据自动处理。完整命令和参数见 [根目录 README](../README.md)。
 
 交互终端使用 tqdm 显示每轮训练/验证的 batch 进度、速度与预计剩余时间。
-训练显示本轮平均优化 loss 和学习率；每轮结束打印验证及最佳 RMSE。
-完整 JSON 指标仍写入 `metrics.jsonl`，非交互输出只保留每轮摘要。
+新频率模型显示当前 batch 的 loss 和学习率，跳过更新时显示原因；续训从已消费 batch 的位置恢复进度。
+旧模型显示本轮平均 loss，并在每轮结束打印验证及最佳 RMSE、写入 `metrics.jsonl`。
+新频率模型的训练历史保存在 checkpoint 中，停止时的验证结果保存在 `result.json`。
+非交互输出默认关闭动态进度条；`train_model.sh` 后台模式设置 `LUNAR_PROGRESS=1`，将进度写入日志。
 
 ## 新频率模型的损失与评价
 
@@ -55,86 +57,55 @@ B/C改用严格原始dB MSE，JSON默认batch4，本次短训练batch2；其余�
 
 ## B/C受预算执行与步恢复
 
-以下是可执行命令，正式训练只由用户显式启动。真实B/C已在H100上各执行2+1步，
-记录见[模型说明](../docs/frequency_model.md)。下面首次运行命令适用于尚未分配账本的工程；
-已有本地smoke账本不能清空重跑。只有原源码/配置/环境身份仍一致时才能使用优化恢复入口；
-保存的Round6 checkpoint与当前源码摘要不同，当前版本会拒绝直接续训，但独立推理仍兼容。
-下列恢复示例针对同版本新建状态。合成夹具承担故障注入与CPU逐位恢复测试。
+正式训练默认在初始化、每个 epoch 结束和正常停止时保存 `last.pt`。
+可添加 `--save-every-steps 500`，每消费 500 个 batch 额外保存一次；
+0 表示只按轮次和停止边界保存。计数包含因空 mask 或 FP16 溢出而跳过更新的 batch。
+`best.pt` 仅在完整验证集的 RMSE 改善时更新。
 
 ```bash
-# 默认check，不访问训练数据或GPU，不创建run；配置可以单独检查。
-python train.py --config configs/frequency_film.json --device cpu
+python train.py --config configs/frequency_film.json \
+  --data-root /path/to/dataset -gpu 0 --execute \
+  --epochs 50 --batch-size 16 --num-workers 4 --save-every-steps 500 \
+  --output-dir runs/frequency_film_50ep_seed42
 
-# 共用固定小集合：发布索引顺序中首个single和首个multi，各自双频。
-# 预算各50步/300训练秒；先完成当前epochs或先达到预算都停止。
-python train.py --config configs/geometry_residual.json --device cpu \
-  --data-root /path/to/dataset --output-dir runs/geometry_residual_smoke \
-  --batch-size 2 --num-workers 0 --threads 1 --seed 42 \
-  --smoke --max-steps 50 --max-seconds 300 --pause-after-steps 2
-python train.py --config configs/frequency_film.json --device cpu \
-  --data-root /path/to/dataset --output-dir runs/frequency_film_smoke \
-  --batch-size 2 --num-workers 0 --threads 1 --seed 42 \
-  --smoke --max-steps 50 --max-seconds 300 --pause-after-steps 2
-
-# 恢复既有分配，不能增加原max-steps/max-seconds/epochs或改变输出目录。
-python train.py --resume runs/geometry_residual_smoke/last.pt --smoke --pause-after-steps 1
-python train.py --resume runs/frequency_film_smoke/last.pt --smoke --pause-after-steps 1
-
-# 正式全数据训练：只提供命令，不自动运行。固定总epochs和累计上限。
-python train.py --config configs/frequency_film.json --device cuda:0 \
-  --data-root /path/to/dataset --output-dir runs/frequency_film_formal \
-  --execute --epochs 20 --max-seconds 86400
-python train.py --resume runs/frequency_film_formal/last.pt --execute
-
-# v2评价从checkpoint读取归一化；去掉max-per-band请求完整4660项评价。
-python evaluate.py --checkpoint runs/frequency_film_smoke/last.pt --device cpu \
-  --data-root /path/to/dataset --max-per-band 1 --output reports/frequency_film/subset_eval.json
+python train.py --resume runs/frequency_film_50ep_seed42/last.pt --execute
 ```
 
-`--max-steps`/`--max-seconds`可在首次运行时降低分配；smoke不能超过每模型50步/300秒。
-`--pause-after-steps`只限制当前调用的有效更新，不减少或重置总分配。训练小集合身份写入
-`run.json`；全部消费身份、D4代码、loss、skip原因和训练秒数保存在checkpoint的history。
-正式模式默认max-steps为epochs×每epoch batch数，默认墙钟上限86400训练秒，可显式缩小。
+正式模式的步数、时间、消费游标在内存中更新，随 checkpoint 一起持久化，
+减少每个 batch 的同步写盘、模型序列化和文件哈希。
+异常退出后从最近保存点重做后续 batch；未保存部分的运行时间也无法由该 checkpoint 恢复。
+如果 checkpoint 已原子替换成功、状态文件尚未更新，恢复时自动采用同一 run 的较新 checkpoint。
+保留原 run 目录及旁边的 `.budget.json`、`.identity`、`.lock` 文件。
 
-smoke只使用仓库固定`reports/frequency_film/smoke_budget.json`；`--budget-file`若显式指定，
-必须指向这个路径。B/C分别一份分配，合计不超过100次更新/600秒启动额度，不转借节余。
-新输出目录、删账本或旧checkpoint不会重新获得额度。账本旁`.identity`保留分配身份，
-`.lock`提供进程互斥；这些文件是恢复状态，不能删除来重跑。正式模式默认使用
-`<output-dir>.budget.json`，也可显式指定输出目录外的独立账本。
+恢复读取模型、优化器、调度器、随机状态、采样位置和归一化统计，要求原代码、环境、
+数据和训练配置一致；允许修改 `--num-workers`。
+本次保存策略升级之前的权重仍可独立推理，继续旧实验的优化需要使用对应旧版训练代码。
+新的训练实验使用新的输出目录。
 
-每batch开始前检查累计额度，训练计时包含读取batch、前向/反向和更新（CUDA同步）。
-当前在途batch允许完成，超时部分单列`budget.overrun_seconds`；达到上限后不启动新batch。
-配置/数据/模型准备、验证和checkpoint保存开销单独写`result.json`的overhead，
-不把它们称为网络训练时间。每个完整消费边界原子保存last.pt，再提交带文件SHA256的账本；
-优化器更新或checkpoint/账本提交事务中断会留下running状态并拒绝自动续训，不回滚或退款。
-已经提交的batch边界则保存pending评价/选模状态：验证中断可恢复补做，
-评价结果与best决定先写last.pt再发布best.pt，重复发布使用相同权重和分数。
-空epoch的no_progress决定立即持久化，恢复不创建空训练循环。
-预算/epochs耗尽时仍补完pending工作；最终checkpoint先记finalized，再写可重复生成的result.json，
-报告写入中断也能补齐，全程不重复优化。非优化工作恢复不增加已消费游标或预算步骤。
-正常安全停机后可重启；耗尽预算、无进展或已完成epochs的重启不执行任何新更新。
+正式训练默认累计时间上限为 86400 秒，首次启动可用 `--max-seconds` 设置；
+总轮数、步数、保存间隔及时间设置从 checkpoint 继承。
+时间统计覆盖 batch 读取、前后向和参数更新；验证和保存另计。
+每个完整 epoch 验证全部 4660 项，子集或合成数据不参与正式 best 选模。
+验证或选模中断后的恢复先完成待处理工作，再继续优化。
 
-v2包含权重、AdamW/余弦/AMP、CPU/Python/NumPy及实际CUDA训练时的CUDA RNG、
-epoch/global_step、已消费batch游标、累计预算、配置/物理单位/嵌入归一化、输入和监督
-独立身份、代码摘要及带scope指标。重启要求自己的last.pt、原始schedule/执行范围/特征/
-单位/统计/数据/代码、PyTorch版本和线程数一致；可改变worker数，按已消费游标重建。
-worker预取不推进保存游标。CPU单线程连续3步与1+2步恢复验证逐位一致；GPU只承诺状态恢复。
-初始化仅seed局部CPU generator；配置检查不会重置加速器随机状态。
+### 加载与精度
 
-缺频batch不更新参数，连续skip达到`--max-skips`（默认10）或整epoch无更新即停止；
-调度器只在有有效更新的完整epoch后推进。空epoch不会改变学习率。
-CUDA AMP的有限loss若产生溢出梯度，由GradScaler跳过更新并降低scale，记录`amp_overflow`。
-该batch计消费与训练秒，global_step/预算步数只计真正更新；history另存`optimizer_updated`，
-checkpoint保存降低后的scale，已提交边界可恢复。AMP跳步同样受上述无进展/预算限制，
-不会为了校准scale增加预算或重放batch。非AMP非有限梯度仍中断并标记不安全事务。
-GradScaler沿用新版API优先、旧`torch.cuda.amp`回退，以兼容声明的PyTorch 2.1/2.2。
-smoke验证固定single/multi子集且永远不写best.pt；正式模式在epoch末完整验证，
-只有官方4660项覆盖证明通过`require_official=True`时才更新best.pt。
-合成夹具的全遍历也不能选择正式best。
+`--num-workers 4` 开启四个数据加载进程，训练中跨 epoch 复用，
+每个 worker 预取两批。增强使用共享 epoch 和样本身份生成，
+预取不会推进已消费游标。0 仍支持主进程加载。
+GPU 路径启用锁页内存和非阻塞传输；验证同样启用预取及锁页内存。
 
-`frequency_checkpoint.load_inference`可在没有训练标签和外部统计文件时独立构造模型及
-val/test输入视图。有监督评价额外比较checkpoint记录的监督身份，替换PL或mask会拒绝；
-输入专用预测不访问这些文件。隐藏test未提供时不会改用val冒充test。
+默认 FP32；`--amp` 保持 FP16，`--amp-dtype bfloat16` 自动开启 BF16。
+BF16 不使用 GradScaler；FP16 使用 GradScaler，并在溢出时跳过更新、降低 scale。
+loss 采用原始 dB MSE，验证保持 FP32。精度设置保存在 checkpoint 中。
+缺频 batch、持续无更新和时间到限仍会正常停止并保存。
+
+### 开发用短训练
+
+`--smoke` 用固定 single/multi 双频子集，继续每 batch 保存和严格累计计费，
+B/C 共用原有固定账本，各最多 50 步 / 300 秒；不产生正式 `best.pt`。
+`--pause-after-steps` 可在完成指定有效更新后保存并暂停。
+历史短训练和原版依赖审计记录见 [实验结果](../docs/results.md)。
 
 ## 无标签完整图与模板导出
 

@@ -1,11 +1,13 @@
 """Shared B/C execution loop with durable budgets and consumed-batch resumes."""
 from pathlib import Path
+import os
 import random
 import time
 
 import numpy as np
 import torch
 from torch.utils.data import DataLoader
+from tqdm import tqdm
 
 from data.loader import dataset_from_config
 from data.normalization import FrozenNormalization
@@ -44,12 +46,12 @@ def _live_inputs(dataset):
 
 
 def train_frequency(cfg, *, mode, max_steps=None, max_seconds=None, budget_file=None,
-                    pause_after_steps=None, max_skips=None):
+                    pause_after_steps=None, max_skips=None, save_every_steps=None):
     """Explicit execution only. pause_after_steps is an invocation boundary,
     not a new allocation. Smoke always uses the repository's one B/C ledger.
 
-    Each completed batch commits a checkpoint and ledger. A crash between those
-    files leaves an unsafe marker and is rejected, never silently rolled back.
+    Formal training saves at epoch/end boundaries and optional batch intervals;
+    interruption replays from the latest checkpoint. Smoke retains per-batch commits.
     """
     setup_start = time.monotonic()
     cfg = resolve_config(overrides=cfg.to_dict())
@@ -78,6 +80,12 @@ def train_frequency(cfg, *, mode, max_steps=None, max_seconds=None, budget_file=
     max_seconds = (saved_execution.get("max_seconds", 300 if mode == "smoke" else 86400.)
                    if max_seconds is None else max_seconds)
     max_skips = saved_execution.get("max_skips", 10) if max_skips is None else max_skips
+    save_every_steps = (saved_execution.get("save_every_steps", 1 if mode == "smoke" else 0)
+                        if save_every_steps is None else save_every_steps)
+    if type(save_every_steps) is not int or save_every_steps < 0:
+        raise ValueError("save_every_steps must be a nonnegative integer")
+    if mode == "smoke" and save_every_steps != 1:
+        raise ValueError("smoke requires save_every_steps=1")
     if type(max_skips) is not int or max_skips < 1:
         raise ValueError("max_skips must be positive")
     output = Path(cfg.output_dir)
@@ -93,7 +101,8 @@ def train_frequency(cfg, *, mode, max_steps=None, max_seconds=None, budget_file=
     if ledger_path == output or ledger_path.is_relative_to(output):
         raise ValueError("budget ledger must survive the run directory, keep it outside output_dir")
     execution = {"mode": mode, "max_steps": max_steps, "max_seconds": max_seconds, "max_skips": max_skips,
-                 "train_rows": rows, "val_rows": val_rows, "frequency_unit": "Hz"}
+                 "train_rows": rows, "val_rows": val_rows, "frequency_unit": "Hz",
+                 "save_every_steps": save_every_steps}
     code = code_identity()
     if state:
         validate_resume(state, cfg, train_set, val_set, execution, sampler, code)
@@ -103,8 +112,9 @@ def train_frequency(cfg, *, mode, max_steps=None, max_seconds=None, budget_file=
     model = build_model(cfg).to(cfg.device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg.epochs)
-    scaler = (torch.amp.GradScaler("cuda", enabled=cfg.amp) if hasattr(torch.amp, "GradScaler")
-              else torch.cuda.amp.GradScaler(enabled=cfg.amp))
+    scale_enabled = cfg.amp and cfg.amp_dtype == "float16"
+    scaler = (torch.amp.GradScaler("cuda", enabled=scale_enabled) if hasattr(torch.amp, "GradScaler")
+              else torch.cuda.amp.GradScaler(enabled=scale_enabled))
     step, consumed, consecutive = 0, 0, 0
     history, best_metric, validation = [], None, None
     pending, finalized = None, False
@@ -126,7 +136,7 @@ def train_frequency(cfg, *, mode, max_steps=None, max_seconds=None, budget_file=
     invocation_steps = 0
     setup_seconds = time.monotonic() - setup_start
     overhead = {"setup_seconds": setup_seconds, "checkpoint_seconds": 0., "validation_seconds": 0.}
-    with BudgetLedger(ledger_path, mode) as ledger:
+    with BudgetLedger(ledger_path, mode, checkpointed=mode == "execute") as ledger:
         ledger.attach(cfg.experiment, output, max_steps, max_seconds,
                       resume=state["budget"] if state else None, checkpoint=cfg.resume)
         previous_training_seconds = ledger.record["seconds"]
@@ -217,6 +227,8 @@ def train_frequency(cfg, *, mode, max_steps=None, max_seconds=None, budget_file=
             if finalized:
                 write_report(latest)  # May be repeated from the finalized checkpoint.
 
+        if not state and mode == "execute":
+            save("initial")  # A first-epoch interruption can restart from initialization.
         was_pending_final = pending is not None and pending["kind"] == "final"
         finish_pending()
         if finalized:
@@ -224,6 +236,11 @@ def train_frequency(cfg, *, mode, max_steps=None, max_seconds=None, budget_file=
             if was_pending_final or stopped():
                 return latest
 
+        loader = DataLoader(train_set, batch_sampler=sampler, num_workers=cfg.num_workers,
+                            generator=torch.Generator(), pin_memory=cfg.device.startswith("cuda"),
+                            **({"multiprocessing_context": "spawn", "timeout": 120,
+                                "persistent_workers": True, "prefetch_factor": 2}
+                               if cfg.num_workers else {}))
         reason = None
         while reason is None:
             reason = stopped() or ("paused" if pause_after_steps is not None and
@@ -232,81 +249,97 @@ def train_frequency(cfg, *, mode, max_steps=None, max_seconds=None, budget_file=
                 break
             finalized = False
             train_set.set_epoch(sampler.epoch)
-            loader = DataLoader(train_set, batch_sampler=sampler, num_workers=cfg.num_workers,
-                                generator=torch.Generator().manual_seed(cfg.seed + sampler.epoch),
-                                **({"multiprocessing_context": "spawn", "timeout": 120} if cfg.num_workers else {}))
+            loader.generator.manual_seed(cfg.seed + sampler.epoch)
             iterator = None
-            while len(sampler):
-                reason = (ledger.stop_reason() or ("no_progress" if consecutive >= max_skips else None) or
-                          ("paused" if pause_after_steps is not None and invocation_steps >= pause_after_steps else None))
-                if reason:
-                    break
-                ledger.begin()
-                start = time.monotonic()
-                if iterator is None:
-                    iterator = iter(loader)  # Include worker startup/prefetch in training time.
-                batch = next(iterator)
-                model.train()
-                optimizer.zero_grad(set_to_none=True)
-                with torch.autocast(device_type="cuda" if cfg.device.startswith("cuda") else "cpu", enabled=cfg.amp):
-                    prediction = forward_batch(model, batch, device=cfg.device)
-                details = strict_band_mse(prediction, batch["training_target_db"].to(cfg.device),
-                                          batch["valid_mask"].to(cfg.device), batch["band"])
-                loss = details["loss"]
-                updated = False
-                skip_reason = details["skip_reason"]
-                if loss is not None:
-                    scaler.scale(loss).backward()
-                    scaler.unscale_(optimizer)
-                    if not scaler.is_enabled() and any(
-                            p.grad is not None and not torch.isfinite(p.grad).all() for p in model.parameters()):
-                        raise FloatingPointError("nonfinite parameter gradient; unsafe run stopped")
-                    scale = scaler.get_scale()
-                    scaler.step(optimizer)
-                    scaler.update()
-                    # GradScaler skips the optimizer and backs off on overflow.
-                    # A skipped batch still commits its scale, consumption and time.
-                    updated = scaler.get_scale() >= scale
-                    if not updated:
-                        skip_reason = "amp_overflow"
-                if updated:
-                    step += 1
-                    invocation_steps += 1
-                    consecutive = 0
-                else:
-                    consecutive += 1
-                if cfg.device.startswith("cuda"):
-                    torch.cuda.synchronize(cfg.device)
-                elapsed = time.monotonic() - start
-                sampler.mark_consumed()
-                consumed += 1
-                ledger.consume(elapsed, updated)
-                history.append({"global_step": step, "epoch": sampler.epoch, "cursor": sampler.cursor,
-                                "samples": list(zip(batch["band"], batch["sample_id"])),
-                                "augmentation": batch["augmentation_code"].tolist(),
-                                "loss_db2": float(loss.detach()) if loss is not None else None,
-                                "optimizer_updated": updated,
-                                "skip_reason": skip_reason, "training_seconds": elapsed})
-                epoch_complete = not len(sampler)
-                if epoch_complete:
-                    if any(item.get("optimizer_updated", item["loss_db2"] is not None)
-                           for item in history[-len(sampler.base):]):
-                        scheduler.step()
-                        sampler.next_epoch()
+            with tqdm(total=len(sampler.base), initial=sampler.cursor,
+                      desc=f"Train {sampler.epoch + 1}/{cfg.epochs}", unit="batch",
+                      mininterval=5.0 if os.environ.get("LUNAR_PROGRESS") == "1" else 0.1,
+                      dynamic_ncols=True, disable=False if os.environ.get("LUNAR_PROGRESS") == "1" else None) as progress:
+                while len(sampler):
+                    reason = (ledger.stop_reason() or ("no_progress" if consecutive >= max_skips else None) or
+                              ("paused" if pause_after_steps is not None and invocation_steps >= pause_after_steps else None))
+                    if reason:
+                        break
+                    ledger.begin()
+                    start = time.monotonic()
+                    if iterator is None:
+                        iterator = iter(loader)  # Include worker startup/prefetch in training time.
+                    batch = next(iterator)
+                    model.train()
+                    learning_rate = optimizer.param_groups[0]["lr"]
+                    optimizer.zero_grad(set_to_none=True)
+                    with torch.autocast(device_type="cuda" if cfg.device.startswith("cuda") else "cpu",
+                                        dtype=getattr(torch, cfg.amp_dtype), enabled=cfg.amp):
+                        prediction = forward_batch(model, batch, device=cfg.device)
+                    details = strict_band_mse(prediction, batch["training_target_db"].to(cfg.device, non_blocking=True),
+                                              batch["valid_mask"].to(cfg.device, non_blocking=True), batch["band"])
+                    loss = details["loss"]
+                    updated = False
+                    skip_reason = details["skip_reason"]
+                    if loss is not None:
+                        scaler.scale(loss).backward()
+                        scaler.unscale_(optimizer)
+                        if not scaler.is_enabled() and any(
+                                p.grad is not None and not torch.isfinite(p.grad).all() for p in model.parameters()):
+                            raise FloatingPointError("nonfinite parameter gradient; unsafe run stopped")
+                        scale = scaler.get_scale()
+                        scaler.step(optimizer)
+                        scaler.update()
+                        # GradScaler skips the optimizer and backs off on overflow.
+                        # A skipped batch still commits its scale, consumption and time.
+                        updated = scaler.get_scale() >= scale
+                        if not updated:
+                            skip_reason = "amp_overflow"
+                    if updated:
+                        step += 1
+                        invocation_steps += 1
+                        consecutive = 0
                     else:
-                        # An entirely skipped epoch cannot advance the LR schedule.
-                        reason = "no_progress"
-                reason = reason or stopped() or ("paused" if pause_after_steps is not None and
-                                                  invocation_steps >= pause_after_steps else None)
-                if reason or (epoch_complete and mode == "execute"):
-                    pending = {"kind": "final" if reason else "epoch", "reason": reason,
-                               "evaluated": False, "write_best": False,
-                               "select_best": epoch_complete and mode == "execute"}
-                save(reason or "batch_boundary")
-                finish_pending()
-                if epoch_complete or reason:
-                    break
-            del iterator, loader
+                        consecutive += 1
+                    if cfg.device.startswith("cuda"):
+                        torch.cuda.synchronize(cfg.device)
+                    elapsed = time.monotonic() - start
+                    sampler.mark_consumed()
+                    consumed += 1
+                    ledger.consume(elapsed, updated)
+                    history.append({"global_step": step, "epoch": sampler.epoch, "cursor": sampler.cursor,
+                                    "samples": list(zip(batch["band"], batch["sample_id"])),
+                                    "augmentation": batch["augmentation_code"].tolist(),
+                                    "loss_db2": float(loss.detach()) if loss is not None else None,
+                                    "optimizer_updated": updated,
+                                    "skip_reason": skip_reason, "training_seconds": elapsed})
+                    epoch_complete = not len(sampler)
+                    if epoch_complete:
+                        if any(item.get("optimizer_updated", item["loss_db2"] is not None)
+                               for item in history[-len(sampler.base):]):
+                            scheduler.step()
+                            sampler.next_epoch()
+                        else:
+                            # An entirely skipped epoch cannot advance the LR schedule.
+                            reason = "no_progress"
+                    reason = reason or stopped() or ("paused" if pause_after_steps is not None and
+                                                      invocation_steps >= pause_after_steps else None)
+                    if reason or (epoch_complete and mode == "execute"):
+                        pending = {"kind": "final" if reason else "epoch", "reason": reason,
+                                   "evaluated": False, "write_best": False,
+                                   "select_best": epoch_complete and mode == "execute"}
+                    if pending or epoch_complete or (save_every_steps and consumed % save_every_steps == 0):
+                        save(reason or "batch_boundary")
+                    loss_value = history[-1]["loss_db2"]
+                    progress.set_postfix(
+                        loss=f"{loss_value:.5f}" if loss_value is not None else "empty mask",
+                        lr=f"{learning_rate:.2g}",
+                        **({"skip": skip_reason} if skip_reason else {}),
+                        refresh=False,
+                    )
+                    progress.update(1)
+                    if pending:
+                        progress.close()  # Finish the train line before validation starts.
+                    finish_pending()
+                    if epoch_complete or reason:
+                        break
+            del iterator
+        del loader
         _live_inputs(train_set)
         _live_inputs(val_set)
         if not finalized:

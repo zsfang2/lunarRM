@@ -19,7 +19,7 @@ from models.presets import EXPERIMENTS, FEATURES, FULL_FEATURES, LEGACY_NAMES, F
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 FREQUENCY_CONFIG_KEYS = ("normalization_file", "film_enabled", "film_layers", "condition_dim",
-                         "geometry_enabled", "frequency_channel", "use_fspl")
+                         "geometry_enabled", "frequency_channel", "use_fspl", "amp_dtype")
 
 
 @dataclass(frozen=True)
@@ -43,6 +43,7 @@ class Config:
     scheduler: str = "cosine"
     device: str = "cuda"
     amp: bool = False
+    amp_dtype: str = "float16"
     data_root: str = DEFAULT_DATA_ROOT
     output_dir: str = "runs/physics_unet"
     resume: str | None = None
@@ -198,6 +199,8 @@ def resolve_config(config_path=None, *, experiment=None, overrides=None) -> Conf
         raise ValueError("device must be cpu, cuda or cuda:N")
     if type(cfg.amp) is not bool or (cfg.amp and cfg.device == "cpu"):
         raise ValueError("amp must be boolean and requires CUDA")
+    if cfg.amp_dtype not in ("float16", "bfloat16"):
+        raise ValueError("amp_dtype must be float16 or bfloat16")
     data = Path(cfg.data_root)
     for key in ("output_dir", "cache_dir"):
         if getattr(cfg, key) is not None:
@@ -222,6 +225,10 @@ def validate_runtime(cfg: Config, *, for_training: bool = False) -> None:
         index = int(cfg.device.partition(":")[2] or "0")
         if index >= torch.cuda.device_count():
             raise ValueError(f"CUDA device index {index} is unavailable")
+        if cfg.amp and cfg.amp_dtype == "bfloat16":
+            with torch.cuda.device(index):
+                if not torch.cuda.is_bf16_supported():
+                    raise ValueError("selected GPU does not support BF16; use --amp-dtype float16")
     if cfg.resume is not None and not Path(cfg.resume).is_file():
         raise ValueError(f"resume checkpoint not found: {cfg.resume}")
     dest = Path(cfg.output_dir)

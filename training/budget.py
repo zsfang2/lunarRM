@@ -1,8 +1,9 @@
-"""Locked persistent allocations. Uncommitted/ambiguous progress fails closed.
+"""Locked allocations with strict smoke and checkpoint-based formal accounting.
 
 The public smoke entrypoint uses one fixed repository ledger. Deleting the
 ledger cannot resume an existing checkpoint; changing output cannot reuse an
-experiment allocation. A running marker survives crashes without a refund.
+experiment allocation. Smoke uses durable per-batch markers; formal runs resume
+the latest atomic checkpoint, replaying work since that saved boundary.
 """
 import copy
 import fcntl
@@ -50,10 +51,13 @@ def checkpoint_hash(path):
 
 
 class BudgetLedger:
-    def __init__(self, path, mode):
+    def __init__(self, path, mode, *, checkpointed=False):
         if mode not in ("smoke", "execute"):
             raise ValueError("unknown execution mode")
         self.path, self.mode = Path(path).resolve(), mode
+        self.checkpointed = checkpointed
+        if checkpointed and mode != "execute":
+            raise ValueError("checkpointed accounting requires formal execution")
         self.record = None
 
     def __enter__(self):
@@ -93,6 +97,30 @@ class BudgetLedger:
         if resume is not None:
             if not self.existed or old is None:
                 raise ValueError("resume budget ledger missing or reset")
+            if self.checkpointed:
+                # Formal training persists progress only at checkpoints. An atomic
+                # checkpoint can be newer than its ledger if commit was interrupted.
+                # Accept that newer boundary, never an older/copied allocation.
+                if (old.get("accounting") != "checkpointed" or
+                        any(old.get(k) != v or resume.get(k) != v for k, v in expected.items()) or
+                        resume.get("ledger_id") != self.value["id"] or
+                        resume.get("ledger_path") != str(self.path) or
+                        resume.get("mode") != self.mode or resume.get("experiment") != experiment or
+                        resume.get("run_id") != old.get("run_id") or
+                        resume.get("accounting") != "checkpointed" or checkpoint is None or
+                        any(resume.get(k, -1) < old.get(k, 0)
+                            for k in ("generation", "steps", "consumed", "seconds"))):
+                    raise ValueError("budget/checkpoint mismatch or stale boundary")
+                digest = checkpoint_hash(checkpoint)
+                if (old.get("status") == "ready" and resume["generation"] == old["generation"] and
+                        old.get("checkpoint_sha256") != digest):
+                    raise ValueError("budget/checkpoint hash mismatch")
+                self.record = {k: copy.deepcopy(v) for k, v in resume.items()
+                               if k not in ("ledger_id", "ledger_path", "mode", "experiment")}
+                self.record.update(status="ready", checkpoint_sha256=digest)
+                self.value["runs"][experiment] = self.record
+                atomic_json(self.value, self.path)
+                return self
             if old.get("status") != "ready":
                 raise ValueError("unsafe budget boundary after interruption; automatic refund/resume is forbidden")
             self.record = old
@@ -104,6 +132,8 @@ class BudgetLedger:
         else:
             self.record = {**expected, "run_id": uuid.uuid4().hex, "steps": 0, "seconds": 0.,
                            "consumed": 0, "generation": 0, "status": "ready", "overrun_seconds": 0.}
+            if self.checkpointed:
+                self.record["accounting"] = "checkpointed"
             self.value["runs"][experiment] = self.record
         return self
 
@@ -128,14 +158,17 @@ class BudgetLedger:
                 os.fsync(stream.fileno())
         self.record["status"] = "running"
         self.record["generation"] += 1
-        atomic_json(self.value, self.path)
+        if not self.checkpointed or not self.existed:
+            atomic_json(self.value, self.path)
+            self.existed = True
 
     def consume(self, seconds, updated):
         self.record["steps"] += int(updated)
         self.record["consumed"] += 1
         self.record["seconds"] += seconds
         self.record["overrun_seconds"] = max(0., self.record["seconds"] - self.record["max_seconds"])
-        atomic_json(self.value, self.path)
+        if not self.checkpointed:
+            atomic_json(self.value, self.path)
 
     def commit(self, checkpoint):
         self.record["checkpoint_sha256"] = checkpoint_hash(checkpoint)

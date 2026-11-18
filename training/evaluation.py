@@ -1,6 +1,7 @@
 """Complete validation or explicitly labelled fixed per-band subsets."""
 
 from contextlib import nullcontext
+import os
 
 import torch
 from torch.utils.data import DataLoader, Subset
@@ -49,8 +50,10 @@ def evaluate_model(model, dataset, *, batch_size=16, device="cpu", num_workers=0
         classify_coverage(expected, source, limited=limited)
     loader = DataLoader(Subset(dataset, indices), batch_size=batch_size, shuffle=False,
                         drop_last=False, num_workers=num_workers,
+                        pin_memory=str(device).startswith("cuda"),
                         **({"generator": torch.Generator().manual_seed(0)} if strict_population else {}),
-                        **({"multiprocessing_context": "spawn", "timeout": 120} if num_workers else {}))
+                        **({"multiprocessing_context": "spawn", "timeout": 120,
+                            "prefetch_factor": 2} if num_workers else {}))
     was_training = model.training
     model.to(device).eval()
     metrics, seen = BandMetrics(), []
@@ -61,7 +64,8 @@ def evaluate_model(model, dataset, *, batch_size=16, device="cpu", num_workers=0
                 if strict_population else nullcontext())
     try:
         with precision, autocast, torch.inference_mode(), tqdm(loader, desc=progress_desc, unit="batch",
-                                          dynamic_ncols=True, disable=None) as progress:
+                                          mininterval=5.0 if os.environ.get("LUNAR_PROGRESS") == "1" else 0.1,
+                                          dynamic_ncols=True, disable=False if os.environ.get("LUNAR_PROGRESS") == "1" else None) as progress:
             for batch in progress:
                 pred = forward_batch(model, batch, device=device)
                 metrics.update(pred.cpu(), batch["target_db"], batch["valid_mask"], batch["band"])

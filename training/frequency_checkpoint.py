@@ -113,7 +113,7 @@ def validate_resume(state, cfg, train_set, val_set, execution, sampler, code):
         raise ValueError("optimizer update states missing/reset")
     if not step and opt:
         raise ValueError("optimizer has updates but global step is zero")
-    if bool(state["scaler"]) != cfg.amp:
+    if bool(state["scaler"]) != (cfg.amp and cfg.amp_dtype == "float16"):
         raise ValueError("AMP state mismatch")
 
 

@@ -64,8 +64,8 @@ not evidence of real-data B/C smoke training. All real data remains read-only.
 Fault-injection regressions interrupt empty-epoch/exhausted validation, evaluation
 completion, before/after best publication and final reporting. Resumes finish
 pending work before optimization, preserve the minimum best score and never spin
-on an empty loader. A separate interruption between checkpoint and ledger commits
-must remain fail-closed. Controlled coverage-valid scores in these tests are
+on an empty loader. Formal runs recover an atomic checkpoint written before its
+ledger commit; smoke keeps strict per-batch accounting. Controlled coverage-valid scores in these tests are
 synthetic bookkeeping inputs, not measurements on official validation data.
 
 The Round8 source regression records 133 passing tests in an unrestricted environment;
@@ -80,7 +80,7 @@ files during supervised checkpoint evaluation, and forbid label access during pr
 An optional real CUDA FP16 convolution produces a finite 20 dB residual with overflowing
 scaled gradients: it checks six skipped batches followed by two actual updates, a committed
 overflow interruption/resume, scaler state, optimizer counters, and skip/time/empty-epoch
-termination. FP32 non-finite gradients remain fail-closed. CUDA tests skip when unavailable;
+termination. FP32 non-finite gradients stop without overwriting the last good checkpoint. CUDA tests skip when unavailable;
 all optimization in these regressions uses temporary synthetic data and independent ledgers.
 The Round10 host run executes the CUDA regression and both worker cases: 140 passed
 in 110.57 seconds. Two deprecation warnings come from deliberately exercising the legacy
@@ -93,3 +93,12 @@ with persisted predict_maps arrays at the same batch size, then checks reported 
 against an independent float64 reference. It uses an untrained inference fixture.
 The Round11 host run passes all 145 tests in 113.08 seconds, including both CUDA cases
 and worker IPC tests; the two legacy GradScaler deprecation warnings remain expected.
+
+Efficiency regressions check epoch/periodic checkpoint writes (including absence of
+per-batch ledger writes), replay after losing unsaved updates, persistent-worker
+ordering/augmentation across epochs, and CUDA BF16 training/resume without a scaler.
+
+2026-11-16 efficiency update: the complete suite passed **152 tests in 122.10s**,
+including CUDA BF16/FP16 and worker IPC cases. GPU tests used a separate H100;
+two expected warnings exercise the legacy GradScaler fallback. This validates
+correctness, not a measured real-data throughput improvement.
