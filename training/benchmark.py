@@ -1,6 +1,7 @@
 """Batch-one inference timing with explicit computation and transfer boundaries."""
 import platform
 import time
+import math
 
 import numpy as np
 import torch
@@ -11,7 +12,14 @@ from models.network import forward_batch
 from training.prediction import full_precision, publish
 
 
-def prepare_from_memory(dem, tx, band, normalization, cfg):
+def prepare_from_memory(dem, tx, band, normalization, cfg, *, profile_backend="numpy",
+                        profile_device="cpu", profile_dtype="float64", profile_chunk_size=4096,
+                        timing_only_unit_scales=False):
+    """Recompute inputs without a feature cache, including map-specific profiles.
+
+Unit path scales are allowed explicitly for *untrained architecture timing*.
+Actual prediction requires the checkpoint's train-only path statistics.
+    """
     geometry_config = normalization.to_dict()["geometry_config"]
     geometry = physical_geometry(dem, tx, **geometry_config)
     sample = normalization.apply({"raw_geometry": torch.from_numpy(geometry["channels"]),
@@ -24,8 +32,40 @@ def prepare_from_memory(dem, tx, band, normalization, cfg):
         features = features[[0, 1, 6]]
     if not cfg.frequency_channel:
         features[-1].zero_()
-    return {"features": features[None], "baseline_db": sample["baseline_db"][None],
-            "frequency_hz": torch.tensor([BAND_FREQUENCIES_HZ[band]], dtype=torch.float64)}
+    result = {"features": features[None], "baseline_db": sample["baseline_db"][None],
+              "frequency_hz": torch.tensor([BAND_FREQUENCIES_HZ[band]], dtype=torch.float64)}
+    if cfg.path_features:
+        from data.path_features import REFERENCE_HZ
+        stats = normalization.to_dict().get("path_statistics")
+        if stats is None:
+            if not timing_only_unit_scales:
+                raise ValueError("path inference requires frozen train path statistics")
+            stats = {"step_m": cfg.profile_step_m, "rms_clearance_m": 1., "rms_fresnel": 1.}
+        if stats["step_m"] != cfg.profile_step_m:
+            raise ValueError("path sampling step differs from frozen normalization")
+        kwargs = {k: geometry_config[k] for k in ("spacing_m", "tx_agl_m", "rx_agl_m")}
+        kwargs["step_m"] = cfg.profile_step_m
+        if profile_backend == "numpy":
+            from data.features import profile_features
+            raw = profile_features(dem, tx, REFERENCE_HZ, dtype=np.float64,
+                                   chunk_size=cfg.receiver_chunk_size, **kwargs)
+            clearance, reference = [torch.from_numpy(raw[k].astype(np.float32))
+                                    for k in ("clearance_m", "fresnel")]
+        elif profile_backend == "torch":
+            from data.torch_profiles import profile_features_torch
+            if profile_dtype not in ("float32", "float64"):
+                raise ValueError("profile dtype must be float32 or float64")
+            tensor = torch.as_tensor(dem, device=profile_device, dtype=getattr(torch, profile_dtype))
+            raw = profile_features_torch(tensor, tx, REFERENCE_HZ, chunk_size=profile_chunk_size, **kwargs)
+            clearance, reference = [raw[k].float() for k in ("clearance_m", "fresnel")]
+            result = device_batch(result, profile_device)
+        else:
+            raise ValueError("profile backend must be numpy or torch")
+        channels = {"los": (clearance >= 0).float(),
+                    "clearance_m": clearance/(stats["rms_clearance_m"] or 1.),
+                    "fresnel": reference*math.sqrt(BAND_FREQUENCIES_HZ[band]/REFERENCE_HZ)/(stats["rms_fresnel"] or 1.)}
+        result["features"] = torch.cat((result["features"], torch.stack([channels[k] for k in cfg.path_features])[None]), dim=1)
+    return result
 
 
 def device_batch(batch, device):
@@ -56,22 +96,25 @@ def measure(operation, device, warmups, repeats):
             "p95_ms": float(np.percentile(durations, 95))}, result
 
 
-def benchmark_case(model, dem, tx, band, normalization, cfg, *, device="cpu", warmups=5, repeats=20):
+def benchmark_case(model, dem, tx, band, normalization, cfg, *, device="cpu", warmups=5, repeats=20,
+                   prepare_options=None):
     if type(warmups) is not int or warmups < 1 or type(repeats) is not int or repeats < 1:
         raise ValueError("positive integer warmups/repeats required")
     model.to(device).eval()
     with full_precision(), torch.inference_mode(), torch.autocast(torch.device(device).type, enabled=False):
-        prepared = device_batch(prepare_from_memory(dem, tx, band, normalization, cfg), device)
+        options = prepare_options or {}
+        prepared = device_batch(prepare_from_memory(dem, tx, band, normalization, cfg, **options), device)
         network, _ = measure(lambda: forward_batch(model, prepared), device, warmups, repeats)
 
         def raw_to_cpu():
-            batch = prepare_from_memory(dem, tx, band, normalization, cfg)
+            batch = prepare_from_memory(dem, tx, band, normalization, cfg, **options)
             return cpu_map(forward_batch(model, device_batch(batch, device)))
         pipeline, result = measure(raw_to_cpu, device, warmups, repeats)
     if result.shape != (1, 1, 256, 256) or result.dtype != np.float32 or not np.isfinite(result).all():
         raise ValueError("invalid benchmark output")
     return {"network": network, "raw_to_cpu": pipeline, "band": band, "frequency_hz": BAND_FREQUENCIES_HZ[band],
             "batch_size": 1, "warmups": warmups, "repeats": repeats,
+            "prepare_options": options, "sample_feature_cache": False,
             "recommended_sample_count_met": warmups >= 5 and repeats >= 20}, result[0]
 
 
@@ -91,7 +134,7 @@ def runtime_info(device):
             "matmul_tf32": False, "cudnn_tf32": False, "eval": True, "inference_mode": True,
             "cuda_synchronized": device.type == "cuda",
             "network_boundary": "prepared device-resident features/baseline/frequency -> network device output",
-            "raw_to_cpu_boundary": "in-memory raw DEM/Tx -> fresh geometry/normalization -> device transfers -> network -> CPU map",
+            "raw_to_cpu_boundary": "in-memory raw DEM/Tx/frequency -> fresh geometry/path features/normalization -> device transfers -> network -> CPU map",
             "excluded": "disk/model loading, serialization, plotting and CSV export are separately reported"}
 
 

@@ -112,3 +112,15 @@ correctness, not a measured real-data throughput improvement.
 两项跳过为未设置 `LUNAR_TEST_DATA_ROOT` 的官方加载器对照；GPU 与多进程测试通过。
 两条 warning 来自已有 GradScaler 兼容回归。JUnit 记录位于本地 `reports/path_ablations_checks.xml`。
 新版完整验证入口独立复现旧基线的平均 RMSE 5.133179 dB。
+
+`test_path_benchmark.py` 检查 CPU/Torch 路径参考在单像素、单行列、边角 Tx、
+不同采样间隔与网格尺度下的一致性，贴近遮挡边界的 LoS 符号和频率缩放，
+无缓存输入与训练 Dataset 的通道一致性，以及每次端到端计时均重新执行路径计算。
+CUDA 可见时同时运行 GPU 物理参考测试。
+包含整数长度斜线路径的采样点数回归，及非零新增通道权重下的 NumPy/Torch
+预测图对照；后者移除标签并禁止缓存访问，使用 checkpoint 内嵌统计完成预测。
+
+2026-11-18 GPU 路径与计时更新：`python -m pytest -q tests` 完整回归
+**181 passed、2 skipped**，135.56 s。CUDA 路径、预测输出、FP16/BF16 和多进程测试通过；
+两项跳过仍为未启用的官方加载器对照，两条 warning 为既有 GradScaler 兼容回归。
+JUnit 记录位于本地 `reports/path_latency_checks.xml`。

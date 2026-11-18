@@ -48,13 +48,25 @@ python -m data.normalization --data-root "$LUNAR_DATA_ROOT" \
 `GPU_ID`、`BATCH_SIZE`、`LR`、`EPOCHS`、`NUM_WORKERS`、`DATA_ROOT`、`RUNS_ROOT`。
 默认 seed=42、200 epochs、batch size=32、lr=3e-4、BF16；验证采用 FP32。
 
-首次训练新增路径特征前，设置 `PROFILE_CACHE` 和 `PATH_NORMALIZATION`，生成共享缓存：
+首次训练新增路径特征前，先测包含特征计算的单图推理耗时：
+
+```bash
+GPU_ID=0 bash experiments/benchmark_paths.sh
+```
+
+该命令直接读取六张固定验证地图，比较 CPU/GPU 路径计算，生成耗时表、CSV 和 PNG。
+每次计时从原始 DEM、Tx、频率开始，包含特征计算、模型前向和数据传输；训练缓存不参与计时。
+新增结构使用未训练权重，仅用于耗时可行性评估。结果保存在打印出的 `reports/path_latency_*/`。
+计算设置和计时边界见 [实验说明](experiments/README.md#推理耗时)。
+
+确认耗时后，设置 `PROFILE_CACHE` 和 `PATH_NORMALIZATION`，生成训练共享缓存：
 
 ```bash
 bash experiments/run.sh add_los prepare
 ```
 
 路径缓存由 DEM 和 Tx 计算，两个频段和三个增量版本共用；已有条目自动复用。
+该缓存减少训练中的重复计算；依赖当前 DEM、Tx 的路径特征在推理测速时重新生成并计时。
 训练集统计在准备完成后保存，并嵌入 checkpoint。完整缓存的未压缩数据约 14 GiB，
 实际使用压缩 NPZ；建议缓存所在磁盘留出至少 16 GiB，再另留训练权重空间。
 缓存应放在原始数据目录之外。基线和容量对照可直接使用基础归一化文件。
@@ -130,12 +142,14 @@ python -m training.compare \
 
 ```bash
 python predict.py --checkpoint runs/ablations/add_los/实际训练目录/best.pt \
-  --data-root "$LUNAR_DATA_ROOT" --split val --device cuda:0 \
+  --data-root "$LUNAR_DATA_ROOT" --split val --device cuda:0 --batch-size 1 \
+  --profile-backend torch \
   --output-dir reports/add_los_maps
 ```
 
 预测只使用 DEM、Tx、频率以及 checkpoint 中的归一化参数；`manifest.json` 记录样本和频段对应关系。
-可用 `--cache-dir` 指定缓存位置。当前本地数据提供公开验证集，独立隐藏测试集尚不可用。
+`--profile-backend torch` 在所选设备重新计算路径特征，使用与测速相同的输入适配器。
+默认的 NumPy 路径可通过 `--cache-dir` 复用训练缓存。当前本地数据提供公开验证集，独立隐藏测试集尚不可用。
 
 ## 文件结构
 

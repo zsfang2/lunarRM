@@ -13,6 +13,7 @@
 - `provenance.py`：随训练结果记录代码身份，便于复现。
 - `validation_population.py` / `.json`：固定发布val身份与完整覆盖/正式选模门槛。
 - `prediction.py`：完整raw-dB图/manifest及严格模板导出；`diagnostics.py` / `benchmark.py`：固定配对图与两种推理成本。
+- `path_benchmark.py`：新增路径特征的 CPU/GPU 数值核对、无缓存单图端到端耗时、CSV/PNG 报告；入口为 `experiments/benchmark_paths.sh`。
 - `audit.py`：原版三入口及数据/模板只读审计。
 
 旧profile默认 AdamW、学习率 3e-4、权重衰减 1e-4、余弦调度、MAE、20轮、batch16、seed42。

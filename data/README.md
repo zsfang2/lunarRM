@@ -113,3 +113,13 @@ python -m data.path_features --data-root /path/to/dataset \
 原基础 7 通道统计原样保留，新增 `path_statistics` 嵌入冻结归一化文件和 checkpoint。
 推理可独立重建通道，无需重新读取训练集或外部归一化文件。
 缓存缺失时按需计算，正式训练前推荐一次性准备以获得稳定吞吐。
+
+`torch_profiles.py` 提供无缓存的 Torch 路径计算，可在 CUDA 上执行。算法保留同样的
+1 m 内部采样、双线性地形插值、天线高度与三维菲涅耳距离；默认调用使用 float64，
+在追加输入通道前转换为 float32。`training.benchmark.prepare_from_memory` 可选择
+`profile_backend="torch"` 与 `profile_device="cuda:0"`，从原始输入重新生成通道。
+常规 Dataset 仍使用 CPU 参考与训练缓存。GPU 计算和缓存读取是不同的执行入口，
+推理性能报告必须包含所选入口每张地图所需的特征计算。测速命令见
+[experiments/README.md](../experiments/README.md#推理耗时)。
+实际预测可使用 `predict.py --profile-backend torch --device cuda:0` 调用同一适配器，
+无需外部缓存或训练归一化文件，正式统计从 checkpoint 读取。

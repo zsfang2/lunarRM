@@ -14,6 +14,8 @@ def main(argv=None):
     source.add_argument("--manifest", help="export existing maps without loading a model")
     parser.add_argument("--data-root")
     parser.add_argument("--cache-dir")
+    parser.add_argument("--profile-backend", choices=("numpy", "torch"), default="numpy",
+                        help="torch recomputes path features on --device without a feature cache")
     parser.add_argument("--split", choices=("train", "val", "test"))
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--output-dir")
@@ -29,7 +31,8 @@ def main(argv=None):
         if args.manifest:
             if not args.template or not args.csv:
                 parser.error("--manifest requires --template and --csv")
-            if any((args.data_root, args.split, args.output_dir, args.sample_ids, args.cache_dir)):
+            if any((args.data_root, args.split, args.output_dir, args.sample_ids, args.cache_dir,
+                    args.profile_backend != "numpy")):
                 parser.error("map export does not accept dataset/prediction arguments")
             result = export_template(args.manifest, args.template, args.csv)
         else:
@@ -39,7 +42,7 @@ def main(argv=None):
             result = predict_maps(args.checkpoint, data_root=args.data_root, split=args.split,
                                   output_dir=args.output_dir, device=args.device, batch_size=args.batch_size,
                                   sample_ids=args.sample_ids, template=args.template, csv_path=args.csv,
-                                  cache_dir=args.cache_dir)
+                                  cache_dir=args.cache_dir, profile_backend=args.profile_backend)
     except (ValueError, OSError) as error:
         parser.error(str(error))
     print(json.dumps(result, indent=2))

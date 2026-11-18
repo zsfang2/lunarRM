@@ -188,12 +188,34 @@ def export_template(manifest_path, template_path, output_csv):
             "manifest_sha256": sha256(manifest_path), "template_sha256": sha256(template_path)}
 
 
+def uncached_device_batches(dataset, indices, cfg, device, batch_size):
+    """Use the same raw-input adapter as timing; never request cached profiles."""
+    from training.benchmark import prepare_from_memory
+    for start in range(0, len(indices), batch_size):
+        samples, sample_ids, bands = [], [], []
+        for index in indices[start:start+batch_size]:
+            band_index, row_index = divmod(index, len(dataset.rows))
+            row, band = dataset.rows[row_index], dataset.bands[band_index]
+            dem = np.array(dataset.raw_dataset.store.array("hm")[int(row["hm_row"])], dtype=np.float32)
+            tx = int(row["tx_row"]), int(row["tx_col"])
+            samples.append(prepare_from_memory(dem, tx, band, dataset.normalization, cfg,
+                           profile_backend="torch", profile_device=device))
+            sample_ids.append(row["sample_id"])
+            bands.append(band)
+        yield {**{key: torch.cat([sample[key] for sample in samples]) for key in samples[0]},
+               "sample_id": sample_ids, "band": bands}
+
+
 def predict_maps(checkpoint, *, split, output_dir, data_root=None, device="cpu", batch_size=2,
-                 sample_ids=None, template=None, csv_path=None, cache_dir=None):
+                 sample_ids=None, template=None, csv_path=None, cache_dir=None, profile_backend="numpy"):
     if split not in ("train", "val", "test") or type(batch_size) is not int or batch_size < 1:
         raise ValueError("explicit valid split and positive batch size required")
     if csv_path is not None and template is None:
         raise ValueError("CSV output requires a template")
+    if profile_backend not in ("numpy", "torch"):
+        raise ValueError("profile_backend must be numpy or torch")
+    if profile_backend == "torch" and cache_dir is not None:
+        raise ValueError("Torch profile prediction recomputes inputs; omit cache_dir")
     checkpoint = Path(checkpoint).resolve()
     checkpoint_hash = sha256(checkpoint)
     model, dataset, state = load_inference(checkpoint, data_root=data_root, split=split, device=device, cache_dir=cache_dir)
@@ -215,8 +237,13 @@ def predict_maps(checkpoint, *, split, output_dir, data_root=None, device="cpu",
     rows = {sid: index for index, sid in enumerate(all_ids)}
     indices = [band_index * len(all_ids) + rows[sid]
                for band_index in range(len(BANDS)) for sid in selected]
-    loader = DataLoader(Subset(dataset, indices), batch_size=batch_size, shuffle=False, num_workers=0,
-                        generator=torch.Generator().manual_seed(0))
+    if profile_backend == "torch":
+        from training.config import resolve_config
+        cfg = resolve_config(overrides={**state["config"], "device": device, "amp": False})
+        loader = uncached_device_batches(dataset, indices, cfg, device, batch_size)
+    else:
+        loader = DataLoader(Subset(dataset, indices), batch_size=batch_size, shuffle=False, num_workers=0,
+                            generator=torch.Generator().manual_seed(42))
     output_dir.mkdir(parents=True, exist_ok=False)
     records = []
     with full_precision(), torch.inference_mode(), torch.autocast(torch.device(device).type, enabled=False):
@@ -238,6 +265,7 @@ def predict_maps(checkpoint, *, split, output_dir, data_root=None, device="cpu",
                                "global_step": state["global_step"]},
                 "normalization_id": dataset.normalization.identity,
                 "execution": {"device": str(device), "batch_size": batch_size,
+                              "path_feature_execution": "torch_recompute" if profile_backend == "torch" else "dataset_cpu",
                               "torch_version": str(torch.__version__), "precision": "float32",
                               "amp": False, "matmul_tf32": False, "cudnn_tf32": False},
                 "input_identity": dataset.input_identity, "code_identity": code_identity()}
