@@ -117,7 +117,7 @@ def validate_resume(state, cfg, train_set, val_set, execution, sampler, code):
         raise ValueError("AMP state mismatch")
 
 
-def load_inference(checkpoint, *, data_root=None, split="val", device="cpu", supervised=False, cfg=None):
+def load_inference(checkpoint, *, data_root=None, split="val", device="cpu", supervised=False, cfg=None, cache_dir=None):
     """Replay embedded statistics; only supervised loading checks label identities."""
     from training.checkpoint import read_checkpoint
     from data.loader import dataset_from_config
@@ -128,6 +128,8 @@ def load_inference(checkpoint, *, data_root=None, split="val", device="cpu", sup
         values = {**state["config"], "device": device, "resume": None, "amp": False}
         if data_root is not None:
             values["data_root"] = str(data_root)
+        if cache_dir is not None:
+            values["cache_dir"] = str(cache_dir)
         cfg = resolve_config(overrides=values)
     validate_runtime(cfg)
     dataset = dataset_from_config(cfg, split, input_only=not supervised, normalization=norm)

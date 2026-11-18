@@ -14,12 +14,13 @@ from pathlib import Path
 import re
 
 from data.paths import DEFAULT_DATA_ROOT
-from models.presets import EXPERIMENTS, FEATURES, FULL_FEATURES, LEGACY_NAMES, FREQUENCY_FEATURES, FILM_LAYERS
+from models.presets import (EXPERIMENTS, FEATURES, FULL_FEATURES, LEGACY_NAMES,
+                            FREQUENCY_FEATURES, FILM_LAYERS, PATH_FEATURES, PATH_EXPERIMENTS)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 FREQUENCY_CONFIG_KEYS = ("normalization_file", "film_enabled", "film_layers", "condition_dim",
-                         "geometry_enabled", "frequency_channel", "use_fspl", "amp_dtype")
+                         "geometry_enabled", "frequency_channel", "use_fspl", "amp_dtype", "path_features")
 
 
 @dataclass(frozen=True)
@@ -59,6 +60,7 @@ class Config:
     geometry_enabled: bool = True
     frequency_channel: bool = True
     use_fspl: bool = True
+    path_features: tuple[str, ...] = ()
 
     def to_dict(self) -> dict:
         result = asdict(self)
@@ -66,6 +68,10 @@ class Config:
         result["bands"] = list(self.bands)
         if self.model == "frequency_unet":
             result["film_layers"] = list(self.film_layers)
+            if self.path_features:
+                result["path_features"] = list(self.path_features)
+            else:
+                result.pop("path_features")  # Preserve existing checkpoint contracts.
         else:
             for key in FREQUENCY_CONFIG_KEYS:
                 result.pop(key)  # Keep legacy checkpoint config dictionaries unchanged.
@@ -117,22 +123,29 @@ def resolve_config(config_path=None, *, experiment=None, overrides=None) -> Conf
     profile = EXPERIMENTS[name]
     frequency_defaults = {}
     if profile.model == "frequency_unet":
-        frequency_defaults = {"width": 32, "groups": 8, "batch_size": 4, "num_workers": 0,
+        frequency_defaults = {"width": 64 if name == "frequency_wide" else 32,
+                              "groups": 8, "batch_size": 4, "num_workers": 0,
                               "normalization_file": "cache/frequency_train_normalization_v1.json",
-                              "film_enabled": name == "frequency_film",
+                              "film_enabled": name not in ("geometry_residual", "geometry_fspl_only"),
+                              "path_features": PATH_EXPERIMENTS.get(name, ()),
                               "frequency_channel": name != "geometry_fspl_only"}
     elif (values.keys() | overrides.keys()) & set(FREQUENCY_CONFIG_KEYS):
         raise ValueError("frequency controls require a frequency model profile")
     resolved = {**asdict(Config()), **asdict(profile), "experiment": name,
                 "output_dir": f"runs/{name}", **frequency_defaults, **values, **overrides}
     if profile.model == "frequency_unet":
-        feature_order = FREQUENCY_FEATURES if resolved["geometry_enabled"] else ("H", "tx", "log_frequency")
+        extra = resolved["path_features"]
+        if not isinstance(extra, (tuple, list)) or tuple(extra) not in ((), PATH_FEATURES[:1], PATH_FEATURES[:2], PATH_FEATURES):
+            raise ValueError("path_features must be a prefix of los, clearance_m, fresnel")
+        if extra and not (resolved["geometry_enabled"] and resolved["frequency_channel"]):
+            raise ValueError("path features require geometry and the frequency channel")
+        feature_order = (FREQUENCY_FEATURES if resolved["geometry_enabled"] else ("H", "tx", "log_frequency")) + tuple(extra)
         if "features" not in values and "features" not in overrides:
             resolved["features"] = feature_order
         head = "residual" if resolved["use_fspl"] else "direct"
         if "head" not in values and "head" not in overrides:
             resolved["head"] = head
-    for key in ("features", "bands", "film_layers"):
+    for key in ("features", "bands", "film_layers", "path_features"):
         sequence = resolved[key]
         if not isinstance(sequence, (list, tuple)) or any(not isinstance(x, str) for x in sequence):
             raise ValueError(f"{key} must be a list of strings")
@@ -169,8 +182,8 @@ def resolve_config(config_path=None, *, experiment=None, overrides=None) -> Conf
         from models.frequency_unet import LAYER_CHANNELS
         if not cfg.film_layers or set(cfg.film_layers) - LAYER_CHANNELS.keys():
             raise ValueError("unknown or empty FiLM layer selection")
-        if cfg.width != 32 or cfg.groups != 8:
-            raise ValueError("frequency U-Net requires width=32 and groups=8")
+        if cfg.width not in (32, 64) or cfg.groups != 8:
+            raise ValueError("frequency U-Net requires width=32 or 64 and groups=8")
         if cfg.features != feature_order or cfg.normalization_file is None:
             raise ValueError("frequency input signature/frozen normalization is required")
         if name == "geometry_fspl_only" and (cfg.film_enabled or cfg.frequency_channel):

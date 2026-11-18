@@ -48,7 +48,7 @@ class FrozenNormalization:
         required = {"format_version", "method", "feature_names", "units", "geometry_config",
                     "height_range_m", "bands_hz", "policies", "train_input_identity", "train_sample_ids",
                     "sample_count", "pixel_count", "statistics", "zero_scale_channels"}
-        if not isinstance(a, dict) or set(a) != required:
+        if not isinstance(a, dict) or set(a) not in (required, required | {"path_statistics"}):
             raise ValueError("normalization artifact fields mismatch")
         if type(a["format_version"]) is not int or a["format_version"] != 1 or a["method"] != METHOD:
             raise ValueError("normalization version/method mismatch")
@@ -81,6 +81,11 @@ class FrozenNormalization:
                 [*stats["rms_xyz"], stats["log_distance_std"]]) if value == 0]
         if a["zero_scale_channels"] != zero:
             raise ValueError("normalization zero-scale policy record mismatch")
+        if "path_statistics" in a:
+            from data.path_features import validate_path_statistics
+            validate_path_statistics(a["path_statistics"])
+            if a["path_statistics"]["pixel_count"] != a["pixel_count"]:
+                raise ValueError("path normalization training population mismatch")
         _digest(a)  # Require a finite JSON-compatible artifact.
 
     def to_dict(self):
@@ -151,7 +156,7 @@ class FrozenNormalization:
 class NormalizedDataset(Dataset):
     """Apply the same frozen input contract to training, validation or prediction."""
 
-    def __init__(self, raw_dataset, normalization, *, geometry_enabled=True, frequency_channel=True):
+    def __init__(self, raw_dataset, normalization, *, geometry_enabled=True, frequency_channel=True, path_features=()):
         if not isinstance(normalization, FrozenNormalization):
             raise ValueError("a validated FrozenNormalization is required")
         normalization.validate_dataset(raw_dataset)
@@ -160,6 +165,17 @@ class NormalizedDataset(Dataset):
             raise ValueError("geometry/frequency switches must be boolean")
         self.geometry_enabled, self.frequency_channel = geometry_enabled, frequency_channel
         self.feature_names = FEATURE_NAMES if geometry_enabled else ("H", "tx", "log_frequency")
+        self.path_features = tuple(path_features)
+        self.path_statistics = normalization.to_dict().get("path_statistics")
+        from models.presets import PATH_FEATURES
+        if self.path_features not in ((), PATH_FEATURES[:1], PATH_FEATURES[:2], PATH_FEATURES):
+            raise ValueError("invalid path feature selection")
+        if self.path_features:
+            if not self.path_statistics or raw_dataset.profile_store is None:
+                raise ValueError("path features require prepared train normalization; run python -m data.path_features")
+            if self.path_statistics["step_m"] != raw_dataset.profile_store.step_m:
+                raise ValueError("path sampling step differs from frozen normalization")
+        self.feature_names += self.path_features
         for key in ("rows", "bands", "split", "augment", "root", "seed", "has_supervision", "input_identity"):
             setattr(self, key, getattr(raw_dataset, key))
         if self.has_supervision:
@@ -182,6 +198,16 @@ class NormalizedDataset(Dataset):
             sample["features"] = sample["features"][[0, 1, 6]]
         if not self.frequency_channel:
             sample["features"][-1].zero_()
+        if self.path_features:
+            from data.path_features import REFERENCE_HZ
+            clearance, reference = sample["raw_path_features"]
+            stats = self.path_statistics
+            channels = {"los": (clearance >= 0).float(),
+                        "clearance_m": clearance / (stats["rms_clearance_m"] or 1.),
+                        "fresnel": reference * math.sqrt(sample["frequency_hz"]/REFERENCE_HZ) / (stats["rms_fresnel"] or 1.)}
+            sample["features"] = torch.cat((sample["features"], torch.stack([channels[k] for k in self.path_features])))
+            if not torch.isfinite(sample["features"]).all():
+                raise ValueError("nonfinite path inputs")
         return sample
 
 

@@ -1,6 +1,6 @@
 # 数据加载
 
-默认目录在 [paths.py](paths.py) 的 `DEFAULT_DATA_ROOT` 中设置；也可用训练参数 `--data-root` 覆盖。
+默认目录在 [paths.py](paths.py) 的 `DEFAULT_DATA_ROOT` 中设置；也可用环境变量 `LUNAR_DATA_ROOT` 或训练参数 `--data-root` 覆盖。
 通过 `--data-root /path/to/lunarRM` 指向已解压的数据集目录，所有数组以只读方式加载。
 
 支持以下官方合并格式（train 和 val 各一套）：
@@ -80,3 +80,36 @@ inputs = NormalizedDataset(LunarInputDataset("/path/to/dataset", "val"), norm)
 
 三种路径使用同一冻结参数。`baseline_db`从未归一化的`distance_m`与真实Hz计算，
 不依赖归一化的几何或任何标签。新模型使用1dB/网络单位的有符号残差组合，旧模型208倍头保持原义。
+
+## 路径特征与共享缓存
+
+[path_features.py](path_features.py) 提供三个增量输入：
+
+| 通道 | 物理含义 | 模型输入缩放 |
+|---|---|---|
+| los | Tx–Rx 直线的内部采样点是否全部高于地形 | 0/1 |
+| clearance_m | 直线高度减地形高度的沿途最小值 | 除以训练集 RMS，保留正负号 |
+| fresnel | 沿途最小的净空 / 第一菲涅耳区半径 | 除以双频等权训练 RMS，保留正负号 |
+
+路径只用 DEM 和天线几何计算。Tx/Rx 离地高度读取元数据，当前为 3 m / 1 m；
+水平采样间隔不超过 1 m，DEM 双线性插值，排除路径端点。
+没有内部采样点的短路径设为 LoS，连续净空及菲涅耳比设为 0。
+菲涅耳半径使用 `sqrt(lambda × 三维距离 × t × (1−t))`。
+
+缓存只存未增强的连续净空和 1 GHz 参考菲涅耳比，LoS 由净空符号得到，
+实际频率的比值为参考值乘 `sqrt(f/1 GHz)`。二者作为标量图随训练的旋转、翻转同步变换；
+原有 dx/dy 等向量仍由变换后的 DEM/Tx 重算。
+缓存身份包含 DEM 内容摘要、Tx、天线/网格设置、路径采样步长及算法版本。
+缓存使用原子写入，完整条目可复用；与目标、mask、频段及增强编号无关。
+
+```bash
+python -m data.path_features --data-root /path/to/dataset \
+  --cache-dir /path/to/profile_cache \
+  --normalization-file cache/frequency_train_normalization_v1.json \
+  --output cache/path_train_normalization_v1.json --workers 4
+```
+
+准备过程生成 train/val 缓存，只有 train 参与统计，所有像素参与且两频等权。
+原基础 7 通道统计原样保留，新增 `path_statistics` 嵌入冻结归一化文件和 checkpoint。
+推理可独立重建通道，无需重新读取训练集或外部归一化文件。
+缓存缺失时按需计算，正式训练前推荐一次性准备以获得稳定吞吐。

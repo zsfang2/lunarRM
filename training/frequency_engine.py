@@ -145,6 +145,8 @@ def train_frequency(cfg, *, mode, max_steps=None, max_seconds=None, budget_file=
             ledger.begin()  # Reserve allocation before the first run-directory write.
             output.mkdir(parents=True, exist_ok=False)
             atomic_json({"config": cfg.to_dict(), "execution": execution,
+                         "code_identity": code,
+                         "model": {"parameters": sum(p.numel() for p in model.parameters()), "model": cfg.model},
                          "train_sample_ids": [train_set.rows[i]["sample_id"] for i in rows],
                          "val_sample_ids": [val_set.rows[i]["sample_id"] for i in val_rows] if val_rows else "all",
                          "normalization_id": train_set.normalization.identity}, output / "run.json")
@@ -219,6 +221,16 @@ def train_frequency(cfg, *, mode, max_steps=None, max_seconds=None, budget_file=
                 # Persist the decision BEFORE publishing best. Recovery repeats the
                 # same write with the same weights, without forgetting the minimum.
                 control_save(reason)
+            from training.curves import record_validation
+            recent = [r["loss_db2"] for r in history if r["epoch"] ==
+                      (sampler.epoch - 1 if sampler.cursor == 0 else sampler.epoch)
+                      and r["loss_db2"] is not None]
+            record_validation(output, epoch=sampler.epoch + sampler.cursor/max(1, len(sampler.base)),
+                              consumed=consumed, learning_rate=optimizer.param_groups[0]["lr"],
+                              train_mse=sum(recent)/len(recent) if recent else None, validation=validation)
+            print(f"Val epoch {sampler.epoch}: mean RMSE={validation['equal_band_rmse_db']} dB; "
+                  f"415 MHz={validation['bands']['415']['rmse_db']}; "
+                  f"5775 MHz={validation['bands']['58']['rmse_db']}", flush=True)
             if pending["write_best"]:
                 atomic_save(snapshot("official_best"), output / "best.pt")
             finalized = pending["kind"] == "final"

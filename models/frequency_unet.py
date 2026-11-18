@@ -17,19 +17,21 @@ class FrequencyUNet(nn.Module):
         self.model_kind = "frequency_unet"
         self.use_fspl, self.frequency_channel = cfg.use_fspl, cfg.frequency_channel
         self.channels = len(cfg.features)
+        self.frequency_index = cfg.features.index("log_frequency")
         self.signature = {"features": tuple(cfg.features), "film_enabled": cfg.film_enabled,
                           "film_layers": tuple(cfg.film_layers), "condition_dim": cfg.condition_dim,
                           "use_fspl": cfg.use_fspl, "frequency_channel": cfg.frequency_channel,
-                          "width": 32, "output_scale_db": 1., "frequency_unit": "Hz"}
+                          "width": cfg.width, "output_scale_db": 1., "frequency_unit": "Hz"}
         # Construct common weights before C-only modules, using a local RNG so
         # unrelated prior random draws and FiLM creation cannot perturb them.
         with torch.random.fork_rng(devices=[]):
             torch.random.default_generator.manual_seed(cfg.seed)
-            self.backbone = LunarUNet(in_channels=self.channels, base_channels=32)
+            common_channels = self.channels - len(cfg.path_features)
+            self.backbone = LunarUNet(in_channels=common_channels, base_channels=cfg.width)
             if cfg.film_enabled:
                 self.frequency_mlp = nn.Sequential(nn.Linear(1, cfg.condition_dim), nn.SiLU(),
                                                   nn.Linear(cfg.condition_dim, cfg.condition_dim), nn.SiLU())
-                self.film_projections = nn.ModuleDict({name: nn.Linear(cfg.condition_dim, 2*LAYER_CHANNELS[name])
+                self.film_projections = nn.ModuleDict({name: nn.Linear(cfg.condition_dim, 2*LAYER_CHANNELS[name]*cfg.width//32)
                                                        for name in cfg.film_layers})
                 for projection in self.film_projections.values():
                     nn.init.zeros_(projection.weight)
@@ -37,6 +39,15 @@ class FrequencyUNet(nn.Module):
             else:
                 self.frequency_mlp = None
                 self.film_projections = nn.ModuleDict()
+            if cfg.path_features:
+                # Match the baseline's common initialization exactly. Added inputs
+                # start with zero weights and learn from the same initial predictor.
+                original = self.backbone.enc1.block[0]
+                expanded = nn.Conv2d(self.channels, cfg.width, 3, padding=1, bias=False)
+                with torch.no_grad():
+                    expanded.weight.zero_()
+                    expanded.weight[:, :common_channels].copy_(original.weight)
+                self.backbone.enc1.block[0] = expanded
 
     def get_extra_state(self):
         return self.signature.copy()
@@ -58,7 +69,7 @@ class FrequencyUNet(nn.Module):
         x = features
         if not self.frequency_channel:
             x = x.clone()
-            x[:, -1] = 0
+            x[:, self.frequency_index] = 0
         modulation = {}
         if self.frequency_mlp is not None:
             embedding = self.frequency_mlp(torch.log(frequency[:, None] / 1e9))

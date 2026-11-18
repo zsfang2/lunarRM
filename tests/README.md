@@ -102,3 +102,13 @@ ordering/augmentation across epochs, and CUDA BF16 training/resume without a sca
 including CUDA BF16/FP16 and worker IPC cases. GPU tests used a separate H100;
 two expected warnings exercise the legacy GradScaler fallback. This validates
 correctness, not a measured real-data throughput improvement.
+
+
+`test_path_ablations.py` 检查路径特征的独立物理参考、八种 D4 增强对齐、
+频率缩放、缓存复用、训练输入统计和无标签推理；检查五个模型的通道/参数量，
+增量版本的共有参数初始化及新增通道梯度，实际短训练和恢复，以及诊断边界对无效标签的处理。
+
+2026-11-18 路径消融更新：完整回归 **165 passed、2 skipped**，用时 131.01 s。
+两项跳过为未设置 `LUNAR_TEST_DATA_ROOT` 的官方加载器对照；GPU 与多进程测试通过。
+两条 warning 来自已有 GradScaler 兼容回归。JUnit 记录位于本地 `reports/path_ablations_checks.xml`。
+新版完整验证入口独立复现旧基线的平均 RMSE 5.133179 dB。

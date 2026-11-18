@@ -102,7 +102,8 @@ def _bilinear(dem, rows, cols):
 
 
 def profile_features(dem_m, tx, frequency_hz, *, spacing_m=1.0, step_m=1.0,
-                     chunk_size=128, memory_budget_mb=64, dtype=np.float64):
+                     chunk_size=128, memory_budget_mb=64, dtype=np.float64,
+                     tx_agl_m=3.0, rx_agl_m=1.0):
     """Bilinear terrain profiles with interior samples at horizontal spacing <= step.
 
     Clearance is antenna-to-antenna line height minus terrain height. Nonnegative
@@ -113,6 +114,9 @@ def profile_features(dem_m, tx, frequency_hz, *, spacing_m=1.0, step_m=1.0,
     are budgeted before any profile matrix is allocated.
     """
     dem, (tr, tc), dtype = _geometry(dem_m, tx, spacing_m, dtype)
+    if any(isinstance(v, (bool, np.bool_)) or not np.isscalar(v) or not np.isfinite(v) or v < 0
+           for v in (tx_agl_m, rx_agl_m)):
+        raise ValueError("antenna heights must be nonnegative finite metres")
     if not np.isfinite(frequency_hz) or frequency_hz <= 0:
         raise ValueError("frequency must be positive finite Hz")
     if not np.isfinite(step_m) or step_m <= 0:
@@ -130,8 +134,10 @@ def profile_features(dem_m, tx, frequency_hz, *, spacing_m=1.0, step_m=1.0,
         raise ValueError("profile sampling exceeds temporary memory budget")
     clearance = np.zeros(dem.size, dtype=dtype)
     fresnel = np.zeros(dem.size, dtype=dtype)
-    tx_height = dem[tr, tc] + 3
-    slant = distance_3d(dem, (tr, tc), spacing_m=spacing_m, dtype=dtype).ravel()
+    tx_height = dem[tr, tc] + tx_agl_m
+    rr, cc = np.indices(dem.shape, dtype=dtype)
+    slant = np.sqrt(((rr-tr)*spacing_m)**2 + ((cc-tc)*spacing_m)**2 +
+                    (dem + rx_agl_m - tx_height)**2).ravel()
     for start in range(0, dem.size, safe_chunk):
         indices = np.arange(start, min(start + safe_chunk, dem.size))
         rr, cc = np.unravel_index(indices, dem.shape)
@@ -143,7 +149,7 @@ def profile_features(dem_m, tx, frequency_hz, *, spacing_m=1.0, step_m=1.0,
         valid = j < steps[:, None]
         t = np.minimum(j / steps[:, None], 1)
         terrain = _bilinear(dem, tr+(rr-tr)[:, None]*t, tc+(cc-tc)[:, None]*t)
-        line = tx_height + (dem[rr, cc]+1-tx_height)[:, None]*t
+        line = tx_height + (dem[rr, cc]+rx_agl_m-tx_height)[:, None]*t
         gap = line-terrain
         radius = np.sqrt((SPEED_OF_LIGHT_M_S/frequency_hz)*slant[indices, None]*t*(1-t))
         ratio = np.full_like(gap, np.inf)

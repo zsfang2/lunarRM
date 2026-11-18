@@ -285,7 +285,8 @@ def test_finalization_faults_keep_best_and_resume_without_updates(data_root, tmp
     coverage = classify_coverage(pairs, population["source_sha256"], limited=False)
     scores = [10.]
     def evaluate(*args, **kwargs):
-        report = {**coverage, "items_seen": 4660, "items_expected": 4660, "equal_band_rmse_db": scores[0]}
+        report = {**coverage, "items_seen": 4660, "items_expected": 4660, "equal_band_rmse_db": scores[0],
+                  "bands": {b: {"rmse_db": scores[0], "mae_db": scores[0]} for b in ("415", "58")}}
         if fault == "evaluated" and not fired:
             fired.append(True)
             raise RuntimeError("injected interruption after evaluation before persistence")
@@ -457,7 +458,9 @@ def test_amp_overflow_commits_scale_and_resumes_actual_updates(data_root, tmp_pa
 
     monkeypatch.setattr(engine, "build_model", build)
     monkeypatch.setattr(engine, "forward_batch", forward)
-    monkeypatch.setattr(engine, "evaluate_model", lambda *a, **kw: {"scope": "synthetic"})
+    monkeypatch.setattr(engine, "evaluate_model", lambda *a, **kw: {
+        "scope": "synthetic", "equal_band_rmse_db": None,
+        "bands": {b: {"rmse_db": None, "mae_db": None} for b in ("415", "58")}})
     options = dict(mode="execute", max_steps=2, max_seconds=120, save_every_steps=1)
     full = engine.train_frequency(cfg, **options)
     split_cfg = replace(cfg, output_dir=cfg.output_dir + "-interrupted")
@@ -518,7 +521,9 @@ def fast_training(monkeypatch):
         def forward(self, features, baseline):
             return baseline + self.bias
     monkeypatch.setattr(engine, "build_model", lambda cfg: Residual())
-    monkeypatch.setattr(engine, "evaluate_model", lambda *a, **kw: {"scope": "synthetic"})
+    monkeypatch.setattr(engine, "evaluate_model", lambda *a, **kw: {
+        "scope": "synthetic", "equal_band_rmse_db": None,
+        "bands": {b: {"rmse_db": None, "mae_db": None} for b in ("415", "58")}})
     return engine
 
 

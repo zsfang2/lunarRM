@@ -189,14 +189,14 @@ def export_template(manifest_path, template_path, output_csv):
 
 
 def predict_maps(checkpoint, *, split, output_dir, data_root=None, device="cpu", batch_size=2,
-                 sample_ids=None, template=None, csv_path=None):
+                 sample_ids=None, template=None, csv_path=None, cache_dir=None):
     if split not in ("train", "val", "test") or type(batch_size) is not int or batch_size < 1:
         raise ValueError("explicit valid split and positive batch size required")
     if csv_path is not None and template is None:
         raise ValueError("CSV output requires a template")
     checkpoint = Path(checkpoint).resolve()
     checkpoint_hash = sha256(checkpoint)
-    model, dataset, state = load_inference(checkpoint, data_root=data_root, split=split, device=device)
+    model, dataset, state = load_inference(checkpoint, data_root=data_root, split=split, device=device, cache_dir=cache_dir)
     output_dir = destination(output_dir, dataset.root)
     all_ids = [row["sample_id"] for row in dataset.rows]
     selected = all_ids if sample_ids is None else list(sample_ids)

@@ -1,6 +1,6 @@
 # 训练与验证
 
-从仓库根目录通过配置选择B/C；默认检查，显式`--smoke`或`--execute`进入共同预算循环。
+从仓库根目录通过配置选择频率模型，显式 `--execute` 训练。分版本运行脚本见 [experiments/](../experiments/README.md)。
 完整命令链见[根README](../README.md)。不指定新profile仍会采用旧physics默认训练行为。
 
 - `engine.py`：U-Net 参数优化，每轮结束自动完整验证并保存权重。
@@ -25,7 +25,7 @@ B/C改用严格原始dB MSE，JSON默认batch4，本次短训练batch2；其余�
 交互终端使用 tqdm 显示每轮训练/验证的 batch 进度、速度与预计剩余时间。
 新频率模型显示当前 batch 的 loss 和学习率，跳过更新时显示原因；续训从已消费 batch 的位置恢复进度。
 旧模型显示本轮平均 loss，并在每轮结束打印验证及最佳 RMSE、写入 `metrics.jsonl`。
-新频率模型的训练历史保存在 checkpoint 中，停止时的验证结果保存在 `result.json`。
+新频率模型每轮写入 `metrics.csv`，打印平均与逐频 RMSE；完整 batch 历史保存在 checkpoint 中，停止时的验证结果保存在 `result.json`。
 非交互输出默认关闭动态进度条；`train_model.sh` 后台模式设置 `LUNAR_PROGRESS=1`，将进度写入日志。
 
 ## 新频率模型的损失与评价
@@ -36,7 +36,7 @@ B/C改用严格原始dB MSE，JSON默认batch4，本次短训练batch2；其余�
 有效预测/标签含NaN/Inf时报错，无效区域不影响loss和梯度。旧`masked_band_loss`保持旧profile语义。
 
 `BandMetrics`以float64累计每频SSE/有效像素数，保留原字段并提供`rmse_415mhz`、
-`rmse_5775mhz`、`mean_rmse`。最后一项是两个频段RMSE的等权均值，不是混合像素RMSE。
+`rmse_5775mhz`、`mean_rmse`。最后一项为两个频段 RMSE 的等权均值。
 没有有效像素时对应指标为null，不写0。指标不裁剪原始dB。
 
 `validation_population.json`固化已审计的发布val索引/metadata SHA256、2330个sample_id、
@@ -186,3 +186,23 @@ python -m training.diagnostics \
 纯模型`B-state_dict.pt`/`C-state_dict.pt`实际序列化测字节数；原训练checkpoint大小另列，
 不以含Adam状态的文件冒充纯权重大小。汇总延迟把四个固定组合等权合并为每边界80次测量。
 已有目录拒绝覆盖，所有诊断输出必须在data-root外；诊断没有优化器调用。
+
+## 本轮增量消融与结果检查
+
+所有路径特征版本和容量对照都通过 `frequency_engine.py` 执行。
+`run.json` 保存最终配置、代码提交、工作区状态、源码/启动脚本摘要及模型参数量。
+`curves.py` 维护每轮 `metrics.csv` 并绘制训练曲线；恢复待完成验证时按 batch 游标更新同一条记录。
+`error_analysis.py` 生成完整验证、距离/突变邻域统计及抽样 LoS/菲涅耳区域指标，
+同时保存逐图 CSV、固定样本 PNG/NPZ 和 README 索引。
+`compare.py` 汇总多个结果，检查验证输入及标签身份，并列出训练控制项的差异。
+
+```bash
+python -m training.error_analysis --checkpoint runs/experiment/best.pt \
+  --device cuda:0 --batch-size 16 --workers 4 \
+  --examples experiments/diagnostic_samples.json --output-dir reports/experiment
+python -m training.compare --reports reports/baseline reports/experiment \
+  --output-dir reports/comparison
+```
+
+路径统计与完整像素指标分别标记，抽样位置在模型之间固定。标签突变边界仅用于诊断。
+详见 [实验说明](../experiments/README.md)。

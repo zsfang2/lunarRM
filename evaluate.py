@@ -24,6 +24,7 @@ def main(argv=None):
     parser.add_argument("--experiment")
     parser.add_argument("--checkpoint")
     parser.add_argument("--data-root")
+    parser.add_argument("--cache-dir")
     parser.add_argument("--device")
     parser.add_argument("--batch-size", type=int)
     parser.add_argument("--num-workers", type=int)
@@ -37,7 +38,7 @@ def main(argv=None):
         torch.set_num_threads(args.threads)
         # With no explicit config, reconstruct the checkpoint's resolved model.
         values = read_checkpoint(args.checkpoint)["config"].copy() if args.checkpoint and not args.config else {}
-        values.update({k: getattr(args, k) for k in ("data_root", "device", "batch_size", "num_workers")
+        values.update({k: getattr(args, k) for k in ("data_root", "device", "batch_size", "num_workers", "cache_dir")
                        if getattr(args, k) is not None})
         values["resume"] = None  # evaluation is not a training resume operation
         values["amp"] = False  # Evaluation always uses FP32, even for AMP-trained weights.

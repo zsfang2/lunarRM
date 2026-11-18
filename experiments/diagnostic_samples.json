@@ -1,0 +1,32 @@
+[
+  {
+    "kind": "median",
+    "sample_id": "00929_49",
+    "band": "415"
+  },
+  {
+    "kind": "p90",
+    "sample_id": "01572_30",
+    "band": "415"
+  },
+  {
+    "kind": "worst",
+    "sample_id": "02490_00",
+    "band": "415"
+  },
+  {
+    "kind": "median",
+    "sample_id": "01977_49",
+    "band": "58"
+  },
+  {
+    "kind": "p90",
+    "sample_id": "02383_13",
+    "band": "58"
+  },
+  {
+    "kind": "worst",
+    "sample_id": "03305_32",
+    "band": "58"
+  }
+]

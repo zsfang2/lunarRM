@@ -1,8 +1,9 @@
 # 项目文档
 
-当前分支`feat/frequency-film`已实现共享U-Net、三维几何、FSPL残差、频率FiLM及完整B/C功能流程。
+当前分支 `feat/path-clearance-ablations` 在频率 FiLM 基础上实现分目录的路径特征消融与容量对照。
 从[根README](../README.md)运行可移植命令；实际功能子集、计时及未运行范围见下方结果记录。
 
+- [path_ablations.md](path_ablations.md)：200 epoch 基线误差分析及本轮消融依据。
 - [prompt.md](prompt.md)：用户原始项目草稿，内容保持不变。
 - [plan.md](plan.md)：已审阅的实施计划、验收标准及用户确认的分支调整。
 - [audit.md](audit.md)：数据接口、模板、单位、原版三阶段依赖及实施前核验记录。

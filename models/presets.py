@@ -14,6 +14,11 @@ FEATURES = frozenset(FULL_FEATURES)
 FREQUENCY_FEATURES = ("H", "tx", "dx", "dy", "dz", "log_distance", "log_frequency")
 FILM_LAYERS = ("bottleneck", "decoder_256", "decoder_128")
 FREQUENCY_EXPERIMENTS = ("geometry_residual", "frequency_film", "geometry_fspl_only")
+PATH_FEATURES = ("los", "clearance_m", "fresnel")
+PATH_EXPERIMENTS = {"frequency_los": PATH_FEATURES[:1],
+                    "frequency_clearance": PATH_FEATURES[:2],
+                    "frequency_fresnel": PATH_FEATURES,
+                    "frequency_wide": ()}
 
 
 @dataclass(frozen=True)
@@ -46,6 +51,8 @@ _profiles["physics_unet_alpha05"] = replace(_profiles["physics_unet"], nlos_alph
 _profiles["physics_unet_direct"] = replace(_profiles["physics_unet"], head="direct")
 for _name in FREQUENCY_EXPERIMENTS:
     _profiles[_name] = Experiment("frequency_unet", "residual", FREQUENCY_FEATURES, loss="mse")
+for _name, _extra in PATH_EXPERIMENTS.items():
+    _profiles[_name] = Experiment("frequency_unet", "residual", FREQUENCY_FEATURES + _extra, loss="mse")
 EXPERIMENTS = MappingProxyType(_profiles)
 
 # Compatibility for saved configurations from earlier repository versions.

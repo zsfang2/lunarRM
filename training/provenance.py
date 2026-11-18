@@ -18,4 +18,10 @@ def code_identity():
                     PROJECT_ROOT / "training/validation_population.json"])
     result["source_sha256"] = {str(p.relative_to(PROJECT_ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
                                for p in paths}
+    # Launcher edits affect future runs; resolved settings already live in each
+    # checkpoint. Record them without invalidating a saved run's optimizer resume.
+    launchers = [*PROJECT_ROOT.glob("experiments/*/config.json"),
+                 *PROJECT_ROOT.glob("experiments/*.sh"), *PROJECT_ROOT.glob("experiments/*/*.sh")]
+    result["launcher_sha256"] = {str(p.relative_to(PROJECT_ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
+                                 for p in sorted(launchers)}
     return result

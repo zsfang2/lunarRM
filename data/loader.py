@@ -222,7 +222,8 @@ class LunarInputDataset(Dataset):
     has_supervision = False
     geometry_names = GEOMETRY_CHANNELS
 
-    def __init__(self, root, split="train", bands=BANDS, *, augment=False, seed=42):
+    def __init__(self, root, split="train", bands=BANDS, *, augment=False, seed=42,
+                 include_profiles=False, cache_dir=None, profile_step_m=1., receiver_chunk_size=128):
         if augment and split != "train":
             raise ValueError("spatial augmentation is only allowed for train")
         self.bands = tuple(bands)
@@ -245,6 +246,11 @@ class LunarInputDataset(Dataset):
         self.store = InputArrayStore(self.root, split)
         self.rows = self.store.rows
         self.input_identity = self.store.input_identity
+        self.profile_store = None
+        if include_profiles:
+            from data.path_features import PathFeatureStore
+            self.profile_store = PathFeatureStore(cache_dir, data_root=self.root, geometry=self.geometry_config,
+                                                  step_m=profile_step_m, chunk_size=receiver_chunk_size)
         self._epoch = multiprocessing.get_context("spawn").Value("q", 0)
 
     def __len__(self):
@@ -270,12 +276,16 @@ class LunarInputDataset(Dataset):
         tx_map = np.zeros(GRID, dtype=np.float32)
         tx_map[r, c] = 1
         arrays = {"raw_dem_m": dem, "tx_map": tx_map, **self._supervision(band, row_idx)}
+        profiles = self.profile_store.get(dem, (r, c)) if self.profile_store else None
         code = augment_code(self.seed, self._epoch.value, row["sample_id"], band) if self.augment else 0
         if code:
             arrays = {name: spatial_transform(value, code) for name, value in arrays.items()}
+            if profiles is not None:
+                profiles = spatial_transform(profiles, code)
         r, c = (int(v) for v in np.argwhere(arrays["tx_map"] == 1)[0])
         geometry = physical_geometry(arrays["raw_dem_m"], (r, c), **self.geometry_config)
         return {**{name: torch.from_numpy(value[None]) for name, value in arrays.items()},
+                **({"raw_path_features": torch.from_numpy(profiles)} if profiles is not None else {}),
                 "raw_geometry": torch.from_numpy(geometry["channels"]),
                 "geometry_config": self.geometry_config.copy(),
                 "input_contract": "raw-antenna-geometry-v1",
@@ -314,9 +324,11 @@ def dataset_from_config(cfg, split, *, augment=False, need_los=False, input_only
             raise ValueError("frequency models do not use profile/LoS inputs")
         norm = normalization if normalization is not None else FrozenNormalization.from_file(cfg.normalization_file)
         raw_type = LunarInputDataset if input_only else LunarGeometryDataset
-        raw = raw_type(cfg.data_root, split, bands=cfg.bands, augment=augment, seed=cfg.seed)
+        raw = raw_type(cfg.data_root, split, bands=cfg.bands, augment=augment, seed=cfg.seed,
+                       include_profiles=bool(cfg.path_features), cache_dir=cfg.cache_dir,
+                       profile_step_m=cfg.profile_step_m, receiver_chunk_size=cfg.receiver_chunk_size)
         return NormalizedDataset(raw, norm, geometry_enabled=cfg.geometry_enabled,
-                                 frequency_channel=cfg.frequency_channel)
+                                 frequency_channel=cfg.frequency_channel, path_features=cfg.path_features)
     if input_only:
         raise ValueError("legacy supervised profiles do not expose an input-only factory")
     return LunarDataset(cfg.data_root, split=split, bands=cfg.bands, features=cfg.features,

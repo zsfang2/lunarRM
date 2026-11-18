@@ -1,5 +1,8 @@
 # 配置
 
+本目录保留已有模型配置。本轮分版本消融配置位于 [experiments/](../experiments/README.md)，
+公共训练参数在 `experiments/settings.sh`，各版本 `config.json` 只记录模型差异。
+
 当前B/C配置为[geometry_residual](geometry_residual.json)与[frequency_film](frequency_film.json)，
 以及[geometry_fspl_only](geometry_fspl_only.json)解析频率对照。默认batch4、epochs20、seed42、
 workers4。JSON展开常用超参数，可直接选择配置启动训练：
