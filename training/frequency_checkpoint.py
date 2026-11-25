@@ -61,6 +61,8 @@ def validate_inference(state, cfg, dataset):
     keys = ("model", "head", "features", "bands", "width", "groups", "film_enabled", "film_layers",
             "condition_dim", "geometry_enabled", "frequency_channel", "use_fspl", "feature_dtype")
     current = cfg.to_dict()
+    if state["config"].get("decoder_refinement", False) != cfg.decoder_refinement:
+        raise ValueError("checkpoint decoder refinement configuration mismatch")
     if any(state["config"].get(k) != current[k] for k in keys):
         raise ValueError("checkpoint inference configuration mismatch")
     if dataset.normalization.identity != norm.identity:

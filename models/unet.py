@@ -38,6 +38,22 @@ class UpBlock(nn.Module):
         return self.conv(torch.cat((x, skip), dim=1), modulation)
 
 
+class DecoderRefinement(nn.Module):
+    """Full-resolution residual correction, initialized to the identity."""
+
+    def __init__(self, channels):
+        super().__init__()
+        self.layers = nn.Sequential(
+            nn.Conv2d(channels, 16, 1, bias=False), nn.SiLU(),
+            nn.Conv2d(16, 16, 3, padding=1, groups=16, bias=False), nn.SiLU(),
+            nn.Conv2d(16, channels, 1, bias=False),
+        )
+        nn.init.zeros_(self.layers[-1].weight)
+
+    def forward(self, features):
+        return features + self.layers(features)
+
+
 class LunarUNet(nn.Module):
     """Three-channel input -> one normalized pathloss map."""
 

@@ -76,3 +76,25 @@ def test_gap_weight_and_empty_auxiliary_populations():
     from dataclasses import replace
     loss = frequency_training_loss(pred, batch, replace(cfg, delta_loss_weight=0))["loss"]
     assert loss.item() == pytest.approx(.5 * 2 / 7)
+
+
+def test_refinement_preserves_initial_single_frequency_prediction():
+    from dataclasses import replace
+    from models.network import build_model
+
+    cfg = resolve_config(experiment="frequency_clearance", overrides={"width": 64})
+    original = build_model(cfg).eval()
+    refined = build_model(replace(cfg, decoder_refinement=True)).eval()
+    assert sum(p.numel() for p in refined.decoder_refinement.parameters()) == 2192
+    features = torch.randn(1, len(cfg.features), 32, 32)
+    fspl = torch.full((1, 1, 32, 32), 100.)
+    for hz in (415e6, 5775e6):
+        f = torch.tensor([hz])
+        with torch.no_grad():
+            expected = original(features, fspl, f)
+        actual = refined(features, fspl, f)
+        assert actual.shape == fspl.shape and torch.equal(actual, expected)
+    actual.sum().backward()
+    assert refined.decoder_refinement.layers[-1].weight.grad.abs().sum() > 0
+    assert "decoder_refinement" not in original.get_extra_state()
+    assert refined.get_extra_state()["decoder_refinement"] is True

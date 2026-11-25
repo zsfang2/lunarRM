@@ -3,7 +3,7 @@
 import torch
 from torch import nn
 
-from models.unet import LunarUNet
+from models.unet import DecoderRefinement, LunarUNet
 from models.network import compose_pathloss_db
 
 
@@ -49,6 +49,11 @@ class FrequencyUNet(nn.Module):
                     expanded.weight[:, :common_channels].copy_(original.weight)
                 self.backbone.enc1.block[0] = expanded
 
+            self.decoder_refinement = None
+            if cfg.decoder_refinement:
+                self.decoder_refinement = DecoderRefinement(cfg.width)
+                self.signature["decoder_refinement"] = True
+
     def get_extra_state(self):
         return self.signature.copy()
 
@@ -86,6 +91,8 @@ class FrequencyUNet(nn.Module):
         x = net.up3(x, e3, modulation.get("decoder_128"))
         x = net.up2(x, e2, modulation.get("decoder_64"))
         x = net.up1(x, e1, modulation.get("decoder_32"))
+        if self.decoder_refinement is not None:
+            x = self.decoder_refinement(x)
         return net.head(x).float()
 
     def forward(self, features, baseline_db=None, frequency_hz=None):

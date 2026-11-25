@@ -22,7 +22,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 FREQUENCY_CONFIG_KEYS = ("normalization_file", "film_enabled", "film_layers", "condition_dim",
                          "geometry_enabled", "frequency_channel", "use_fspl", "amp_dtype", "path_features")
 ABLATION_DEFAULTS = {"paired_sampling": False, "edge_loss_weight": 0.,
-                     "delta_loss_weight": 0., "gap_neighbor_weight": 1.}
+                     "delta_loss_weight": 0., "gap_neighbor_weight": 1., "decoder_refinement": False}
 
 
 @dataclass(frozen=True)
@@ -67,6 +67,7 @@ class Config:
     edge_loss_weight: float = 0.
     delta_loss_weight: float = 0.
     gap_neighbor_weight: float = 1.
+    decoder_refinement: bool = False
 
     def to_dict(self) -> dict:
         result = asdict(self)
@@ -185,7 +186,8 @@ def resolve_config(config_path=None, *, experiment=None, overrides=None) -> Conf
                                   for k in (1, 2, 4, 8, 16)):
         raise ValueError("width is incompatible with the unet GroupNorm architecture")
     if cfg.model == "frequency_unet":
-        for key in ("film_enabled", "geometry_enabled", "frequency_channel", "use_fspl", "paired_sampling"):
+        for key in ("film_enabled", "geometry_enabled", "frequency_channel", "use_fspl",
+                    "paired_sampling", "decoder_refinement"):
             if type(getattr(cfg, key)) is not bool:
                 raise ValueError(f"{key} must be boolean")
         _integer(cfg.condition_dim, "condition_dim", 1)
