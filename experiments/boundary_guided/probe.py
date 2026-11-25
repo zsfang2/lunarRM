@@ -62,7 +62,7 @@ def terrain_rows(rows, limit, rng):
     return sorted(int(rng.choice(by_terrain[name])) for name in chosen)
 
 
-def scene(dataset, index):
+def scene(dataset, index, *, code_builder=geometry_codes):
     row = dataset.rows[index]
     dem = dataset.store.array("hm")[int(row["hm_row"])]
     tx = int(row["tx_row"]), int(row["tx_col"])
@@ -70,16 +70,16 @@ def scene(dataset, index):
     labels = [dataset._supervision(band, index) for band in BANDS]
     common = labels[0]["valid_mask"] & labels[1]["valid_mask"]
     axes = []
-    for axis, codes in zip((1, 0), geometry_codes(dem, tx, clearance), strict=True):
+    for axis, codes in zip((1, 0), code_builder(dem, tx, clearance), strict=True):
         valid0, valid1 = pair(common, axis)
         jumps = [np.abs(np.diff(label["target_db"], axis=axis)) >= 5 for label in labels]
         axes.append((valid0 & valid1, codes, jumps))
     return dem, tx, axes
 
 
-def counts_for(axes):
+def counts_for(axes, bin_counts=BIN_COUNTS):
     # USABLE pairs, then independently the number of positives in each band.
-    result = [np.zeros((size, 3), dtype=np.int64) for size in BIN_COUNTS]
+    result = [np.zeros((size, 3), dtype=np.int64) for size in bin_counts]
     for valid, codes, jumps in axes:
         for table, code in zip(result, codes, strict=True):
             table[:, 0] += np.bincount(code[valid], minlength=len(table))
