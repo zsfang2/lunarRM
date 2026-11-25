@@ -2,6 +2,7 @@
 
 import math
 import torch
+from torch.nn import functional as F
 
 
 def validate_batch(pred, target, mask, bands):
@@ -51,7 +52,12 @@ def masked_band_loss(pred, target, mask, bands, *, kind="mae", geometric_los=Non
     return result
 
 
-def strict_band_mse(pred, target, mask, bands):
+def gap_neighbors(mask):
+    """Valid pixels within Chebyshev distance two of an in-map invalid pixel."""
+    return mask & (F.max_pool2d((~mask).float(), 5, stride=1, padding=2) > 0)
+
+
+def strict_band_mse(pred, target, mask, bands, *, gap_neighbor_weight=1.):
     """Unscaled dB² loss with exactly half weight per valid band population.
 
     An empty individual item is allowed; an empty entire band skips the update.
@@ -61,6 +67,7 @@ def strict_band_mse(pred, target, mask, bands):
     if not pred.is_floating_point() or not target.is_floating_point():
         raise ValueError("prediction and target must be floating dB")
     counts = mask.flatten(1).sum(1)
+    gap = gap_neighbors(mask) if gap_neighbor_weight != 1 else None
     terms, pixels, missing = [], {}, []
     for band in ("415", "58"):
         rows = torch.tensor([b == band for b in bands], device=mask.device, dtype=torch.bool)
@@ -74,7 +81,12 @@ def strict_band_mse(pred, target, mask, bands):
         p, t = pred[selected].to(dtype), target[selected].to(dtype)
         if not torch.isfinite(p).all() or not torch.isfinite(t).all():
             raise FloatingPointError("non-finite valid prediction/target")
-        mean = (p-t).square().mean()
+        squared = (p-t).square()
+        if gap is None:
+            mean = squared.mean()
+        else:
+            weights = 1 + (gap_neighbor_weight - 1) * gap[selected].to(dtype)
+            mean = (weights * squared).sum() / weights.sum()
         if not torch.isfinite(mean):
             raise FloatingPointError("non-finite raw dB loss reduction")
         terms.append(mean)
@@ -82,3 +94,60 @@ def strict_band_mse(pred, target, mask, bands):
     return {"loss": loss, "error": loss, "valid_pixels": int(counts.sum()),
             "skipped_items": int((counts == 0).sum()), "band_valid_pixels": pixels,
             "missing_bands": missing, "skip_reason": "missing_valid_band:" + ",".join(missing) if missing else None}
+
+
+def check_frequency_pairs(bands, sample_ids, augmentation):
+    if (len(bands) % 2 or len(bands) != len(sample_ids) or len(bands) != len(augmentation)
+            or any(b != "415" for b in bands[::2]) or any(b != "58" for b in bands[1::2])
+            or sample_ids[::2] != sample_ids[1::2]
+            or not torch.equal(augmentation[::2], augmentation[1::2])):
+        raise ValueError("expected aligned low/high frequency pairs with matching IDs and augmentation")
+
+
+def signed_edge_mse(error, target, mask, bands):
+    """Pool valid horizontal and vertical jump pairs, then average eligible bands."""
+    sums = error.new_zeros(len(error))
+    counts = torch.zeros(len(error), device=mask.device, dtype=torch.long)
+    for axis in (-2, -1):
+        n = mask.size(axis) - 1
+        adjacent = mask.narrow(axis, 0, n) & mask.narrow(axis, 1, n)
+        selected = adjacent & (target.diff(dim=axis).abs() >= 5.)
+        sums = sums + torch.where(selected, error.diff(dim=axis), 0.).square().flatten(1).sum(1)
+        counts += selected.flatten(1).sum(1)
+    terms, eligible = [], []
+    for band in ("415", "58"):
+        rows = torch.tensor([b == band for b in bands], device=mask.device)
+        count = counts[rows].sum()
+        terms.append(sums[rows].sum() / count.clamp_min(1))
+        eligible.append(count > 0)
+    return torch.stack(terms).sum() / torch.stack(eligible).sum().clamp_min(1)
+
+
+def frequency_training_loss(pred, batch, cfg):
+    bands = batch["band"]
+    mask = batch["valid_mask"].to(pred.device, non_blocking=True)
+    target = batch["training_target_db"].to(pred.device, non_blocking=True)
+    if cfg.paired_sampling:
+        check_frequency_pairs(bands, batch["sample_id"], batch["augmentation_code"])
+    details = strict_band_mse(pred, target, mask, bands, gap_neighbor_weight=cfg.gap_neighbor_weight)
+    if details["loss"] is None or not (cfg.edge_loss_weight or cfg.delta_loss_weight):
+        return details
+
+    # Mask before differencing, including NaN placeholders and their gradients.
+    target = torch.where(mask, target.float(), 0.)
+    error = torch.where(mask, pred.float(), 0.) - target
+    loss = details["loss"]
+    components = {"map_db2": loss.detach()}
+    if cfg.edge_loss_weight:
+        edge = signed_edge_mse(error, target, mask, bands)
+        components["edge_db2"] = edge.detach()
+        loss = loss + cfg.edge_loss_weight * edge
+    if cfg.delta_loss_weight:
+        joint = mask[::2] & mask[1::2]
+        delta = (error[1::2] - error[::2])[joint].square().sum() / joint.sum().clamp_min(1)
+        components["delta_db2"] = delta.detach()
+        loss = loss + cfg.delta_loss_weight * delta
+    if not torch.isfinite(loss):
+        raise FloatingPointError("non-finite weighted frequency objective")
+    details.update(loss=loss, components=components)
+    return details

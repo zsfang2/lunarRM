@@ -19,7 +19,7 @@ from training.config import resolve_config, validate_runtime
 from training.evaluation import evaluate_model
 from training.frequency_checkpoint import (capture_rng, data_identity, input_output_contract,
                                            validate_resume)
-from training.losses import strict_band_mse
+from training.losses import frequency_training_loss
 from training.metrics import selection_score
 from training.provenance import code_identity
 
@@ -284,8 +284,7 @@ def train_frequency(cfg, *, mode, max_steps=None, max_seconds=None, budget_file=
                     with torch.autocast(device_type="cuda" if cfg.device.startswith("cuda") else "cpu",
                                         dtype=getattr(torch, cfg.amp_dtype), enabled=cfg.amp):
                         prediction = forward_batch(model, batch, device=cfg.device)
-                    details = strict_band_mse(prediction, batch["training_target_db"].to(cfg.device, non_blocking=True),
-                                              batch["valid_mask"].to(cfg.device, non_blocking=True), batch["band"])
+                    details = frequency_training_loss(prediction, batch, cfg)
                     loss = details["loss"]
                     updated = False
                     skip_reason = details["skip_reason"]
@@ -319,6 +318,7 @@ def train_frequency(cfg, *, mode, max_steps=None, max_seconds=None, budget_file=
                                     "samples": list(zip(batch["band"], batch["sample_id"])),
                                     "augmentation": batch["augmentation_code"].tolist(),
                                     "loss_db2": float(loss.detach()) if loss is not None else None,
+                                    **{k: float(v) for k, v in details.get("components", {}).items()},
                                     "optimizer_updated": updated,
                                     "skip_reason": skip_reason, "training_seconds": elapsed})
                     epoch_complete = not len(sampler)
