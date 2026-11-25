@@ -21,6 +21,7 @@ from models.presets import (EXPERIMENTS, FEATURES, FULL_FEATURES, LEGACY_NAMES,
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 FREQUENCY_CONFIG_KEYS = ("normalization_file", "film_enabled", "film_layers", "condition_dim",
                          "geometry_enabled", "frequency_channel", "use_fspl", "amp_dtype", "path_features")
+ABLATION_DEFAULTS = {"paired_sampling": False}
 
 
 @dataclass(frozen=True)
@@ -61,11 +62,16 @@ class Config:
     frequency_channel: bool = True
     use_fspl: bool = True
     path_features: tuple[str, ...] = ()
+    paired_sampling: bool = False
 
     def to_dict(self) -> dict:
         result = asdict(self)
         result["features"] = list(self.features)
         result["bands"] = list(self.bands)
+        # Absent defaults preserve configuration signatures in historical checkpoints.
+        for key, default in ABLATION_DEFAULTS.items():
+            if result[key] == default:
+                result.pop(key)
         if self.model == "frequency_unet":
             result["film_layers"] = list(self.film_layers)
             if self.path_features:
@@ -129,7 +135,7 @@ def resolve_config(config_path=None, *, experiment=None, overrides=None) -> Conf
                               "film_enabled": name not in ("geometry_residual", "geometry_fspl_only"),
                               "path_features": PATH_EXPERIMENTS.get(name, ()),
                               "frequency_channel": name != "geometry_fspl_only"}
-    elif (values.keys() | overrides.keys()) & set(FREQUENCY_CONFIG_KEYS):
+    elif (values.keys() | overrides.keys()) & (set(FREQUENCY_CONFIG_KEYS) | ABLATION_DEFAULTS.keys()):
         raise ValueError("frequency controls require a frequency model profile")
     resolved = {**asdict(Config()), **asdict(profile), "experiment": name,
                 "output_dir": f"runs/{name}", **frequency_defaults, **values, **overrides}
@@ -175,7 +181,7 @@ def resolve_config(config_path=None, *, experiment=None, overrides=None) -> Conf
                                   for k in (1, 2, 4, 8, 16)):
         raise ValueError("width is incompatible with the unet GroupNorm architecture")
     if cfg.model == "frequency_unet":
-        for key in ("film_enabled", "geometry_enabled", "frequency_channel", "use_fspl"):
+        for key in ("film_enabled", "geometry_enabled", "frequency_channel", "use_fspl", "paired_sampling"):
             if type(getattr(cfg, key)) is not bool:
                 raise ValueError(f"{key} must be boolean")
         _integer(cfg.condition_dim, "condition_dim", 1)

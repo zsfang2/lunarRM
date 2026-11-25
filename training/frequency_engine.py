@@ -74,7 +74,8 @@ def train_frequency(cfg, *, mode, max_steps=None, max_seconds=None, budget_file=
     _live_inputs(val_set)
     rows = fixed_rows(train_set) if mode == "smoke" else list(range(len(train_set.rows)))
     val_rows = fixed_rows(val_set) if mode == "smoke" else None
-    sampler = ConsumedBatchSampler(len(train_set.rows), rows, cfg.batch_size, cfg.seed)
+    sampler = ConsumedBatchSampler(len(train_set.rows), rows, cfg.batch_size, cfg.seed,
+                                   paired=cfg.paired_sampling)
     max_steps = (saved_execution.get("max_steps", 50 if mode == "smoke" else cfg.epochs*len(sampler))
                  if max_steps is None else max_steps)
     max_seconds = (saved_execution.get("max_seconds", 300 if mode == "smoke" else 86400.)

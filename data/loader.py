@@ -223,7 +223,8 @@ class LunarInputDataset(Dataset):
     geometry_names = GEOMETRY_CHANNELS
 
     def __init__(self, root, split="train", bands=BANDS, *, augment=False, seed=42,
-                 include_profiles=False, cache_dir=None, profile_step_m=1., receiver_chunk_size=128):
+                 include_profiles=False, cache_dir=None, profile_step_m=1., receiver_chunk_size=128,
+                 paired_augmentation=False):
         if augment and split != "train":
             raise ValueError("spatial augmentation is only allowed for train")
         self.bands = tuple(bands)
@@ -232,6 +233,7 @@ class LunarInputDataset(Dataset):
         augment_code(seed, 0, "validate_seed", "415")
         self.root, self.split = Path(root).resolve(), split
         self.augment, self.seed = augment, seed
+        self.paired_augmentation = paired_augmentation
         self.metadata = json.loads((self.root / "metadata.json").read_text())
         if self.metadata.get("grid") != list(GRID):
             raise ValueError("expected official 256x256 grid")
@@ -277,7 +279,8 @@ class LunarInputDataset(Dataset):
         tx_map[r, c] = 1
         arrays = {"raw_dem_m": dem, "tx_map": tx_map, **self._supervision(band, row_idx)}
         profiles = self.profile_store.get(dem, (r, c)) if self.profile_store else None
-        code = augment_code(self.seed, self._epoch.value, row["sample_id"], band) if self.augment else 0
+        key = "pair" if self.paired_augmentation else band
+        code = augment_code(self.seed, self._epoch.value, row["sample_id"], key) if self.augment else 0
         if code:
             arrays = {name: spatial_transform(value, code) for name, value in arrays.items()}
             if profiles is not None:
@@ -325,6 +328,7 @@ def dataset_from_config(cfg, split, *, augment=False, need_los=False, input_only
         norm = normalization if normalization is not None else FrozenNormalization.from_file(cfg.normalization_file)
         raw_type = LunarInputDataset if input_only else LunarGeometryDataset
         raw = raw_type(cfg.data_root, split, bands=cfg.bands, augment=augment, seed=cfg.seed,
+                       paired_augmentation=cfg.paired_sampling,
                        include_profiles=bool(cfg.path_features), cache_dir=cfg.cache_dir,
                        profile_step_m=cfg.profile_step_m, receiver_chunk_size=cfg.receiver_chunk_size)
         return NormalizedDataset(raw, norm, geometry_enabled=cfg.geometry_enabled,

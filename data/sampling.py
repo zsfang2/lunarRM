@@ -11,13 +11,13 @@ class ConsumedBatchSampler(Sampler):
     Iteration/prefetch never commits progress. Each iterator snapshots its start,
     so advancing the consumer cannot affect batches already queued by workers.
     """
-    def __init__(self, total_rows, row_indices, batch_size, seed=42):
+    def __init__(self, total_rows, row_indices, batch_size, seed=42, *, paired=False):
         self.rows = list(row_indices)
         if (not self.rows or len(set(self.rows)) != len(self.rows) or
                 any(type(i) is not int or not 0 <= i < total_rows for i in self.rows)):
             raise ValueError("invalid fixed training rows")
         self.total_rows = total_rows
-        self.base = BalancedBatchSampler(len(self.rows), 2, batch_size, seed)
+        self.base = BalancedBatchSampler(len(self.rows), 2, batch_size, seed, paired=paired)
         self.cursor = 0
 
     @property
@@ -58,7 +58,7 @@ class ConsumedBatchSampler(Sampler):
 
 
 class BalancedBatchSampler(Sampler):
-    def __init__(self, rows_per_band, num_bands, batch_size, seed=42):
+    def __init__(self, rows_per_band, num_bands, batch_size, seed=42, *, paired=False):
         for name, value in (("rows_per_band", rows_per_band), ("num_bands", num_bands),
                             ("batch_size", batch_size)):
             if type(value) is not int or value < 1:
@@ -69,6 +69,7 @@ class BalancedBatchSampler(Sampler):
             raise ValueError("seed must be a nonnegative integer")
         self.rows_per_band, self.num_bands = rows_per_band, num_bands
         self.batch_size, self.seed, self.epoch = batch_size, seed, 0
+        self.paired = paired
 
     def set_epoch(self, epoch):
         if type(epoch) is not int or epoch < 0:
@@ -80,8 +81,12 @@ class BalancedBatchSampler(Sampler):
 
     def __iter__(self):
         generator = torch.Generator().manual_seed((self.seed + self.epoch) % (2**63))
-        orders = [torch.randperm(self.rows_per_band, generator=generator).tolist()
-                  for _ in range(self.num_bands)]
+        if self.paired:
+            order = torch.randperm(self.rows_per_band, generator=generator).tolist()
+            orders = [order] * self.num_bands
+        else:
+            orders = [torch.randperm(self.rows_per_band, generator=generator).tolist()
+                      for _ in range(self.num_bands)]
         per_band = self.batch_size // self.num_bands
         for start in range(0, self.rows_per_band, per_band):
             yield [orders[band][row] + band * self.rows_per_band
@@ -91,7 +96,8 @@ class BalancedBatchSampler(Sampler):
     def state_dict(self):
         return {"rows_per_band": self.rows_per_band, "num_bands": self.num_bands,
                 "batch_size": self.batch_size, "seed": self.seed, "epoch": self.epoch,
-                "tail_policy": "keep_balanced", "resume_granularity": "epoch_boundary"}
+                "tail_policy": "keep_balanced", "resume_granularity": "epoch_boundary",
+                **({"paired": True} if self.paired else {})}
 
     def load_state_dict(self, state):
         expected = self.state_dict()
