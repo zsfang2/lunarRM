@@ -30,6 +30,8 @@ def main(argv=None):
         parser.add_argument(f"--{key}", type=int)
     parser.add_argument("--lr", type=float)
     parser.add_argument("--weight-decay", type=float)
+    parser.add_argument("--early-stopping-patience", type=int,
+                        help="stop after this many complete validation epochs without a new minimum (0 disables)")
     parser.add_argument("--paired-sampling", action="store_true", default=None)
     parser.add_argument("--decoder-refinement", action="store_true", default=None)
     for key in ("edge-loss-weight", "delta-loss-weight", "gap-neighbor-weight"):

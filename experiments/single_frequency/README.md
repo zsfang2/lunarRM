@@ -6,14 +6,18 @@
 
 | 组名 | 与 control 的差异 | 推理计算 |
 |---|---|---|
-| control | 成对采样，逐频有效像素 MSE | W64 |
-| edge | 对真实跳变 ≥5 dB 的有效水平、竖直像素对增加 0.05 倍有符号差分 MSE | W64 |
+| control（逐像素对照组） | 在有效像素上比较预测和真实路径损耗，按频段等权平均平方误差 | W64 |
+| edge（跳变监督组） | 保留 control 的全部设置，对真实损耗相差至少 5 dB 的有效水平、竖直邻居，加上 0.05 倍有符号差分 MSE | W64 |
 | delta | 在两频掩码交集增加 0.10 倍额外频差 MSE | W64 |
 | edge-delta | 同时启用 edge、delta | W64 |
 | gap | 距无效像素 ≤2 像素的有效格点权重为 2，其余为 1，逐频归一 | W64 |
 | refine | 最后一级解码器后加入零初始化的全分辨率残差块 | W64 加 2,192 个权重 |
 
 ### 训练与复现
+
+两组都从相同随机初始化独立训练，输入同一类 Tx、DEM 和单个频率，各输出一张图。例如相邻两格的真值是 100、112 dB，模型预测 103、107 dB：两组都计算各格的预测误差。跳变监督组还比较预测的 +4 dB 与真实的 +12 dB，给跨越边界的 8 dB 幅度误差单独提供训练信号。
+
+各组最多训练 200 轮，每个完整轮结束后用官方验证集两频等权平均 RMSE 选模。严格创新低就保存 `best.pt` 并重置早停计数；连续 30 个完整验证轮没有新低则停止。可统一用 `--early-stopping-patience N` 修改，0 表示关闭。最终比较各组各自的 `best.pt`，并记录最佳轮次、两频 RMSE 与均值；这些字段在 `result.json` 的 `best_validation` 中。固定轮次只用于观察曲线，`last.pt` 用于断点续训。
 
 从仓库根目录运行。路径剖面与训练集归一化沿用净空组。新数据目录的准备步骤见[路径特征说明](../../docs/path_ablations.md)。先比较 control、edge，再比较 delta、edge-delta。gap 与 refine 分别和采用相同损失的对照比较。
 
@@ -29,7 +33,7 @@ bash experiments/single_frequency/run.sh edge --execute --device cuda:7 --amp-dt
 
 ```bash
 python -m experiments.single_frequency.evaluate \
-  --checkpoint runs/single_frequency/edge/best.pt --device cuda:7 \
+  --run-dir runs/single_frequency/edge --device cuda:7 \
   --cache-dir cache/path_profiles --pairs-per-batch 4 \
   --time-requests --output runs/single_frequency/edge/comparison.json
 ```

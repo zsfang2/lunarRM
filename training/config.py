@@ -22,7 +22,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 FREQUENCY_CONFIG_KEYS = ("normalization_file", "film_enabled", "film_layers", "condition_dim",
                          "geometry_enabled", "frequency_channel", "use_fspl", "amp_dtype", "path_features")
 ABLATION_DEFAULTS = {"paired_sampling": False, "edge_loss_weight": 0.,
-                     "delta_loss_weight": 0., "gap_neighbor_weight": 1., "decoder_refinement": False}
+                     "delta_loss_weight": 0., "gap_neighbor_weight": 1., "decoder_refinement": False,
+                     "early_stopping_patience": 0}
 
 
 @dataclass(frozen=True)
@@ -64,6 +65,7 @@ class Config:
     use_fspl: bool = True
     path_features: tuple[str, ...] = ()
     paired_sampling: bool = False
+    early_stopping_patience: int = 0
     edge_loss_weight: float = 0.
     delta_loss_weight: float = 0.
     gap_neighbor_weight: float = 1.
@@ -191,6 +193,7 @@ def resolve_config(config_path=None, *, experiment=None, overrides=None) -> Conf
             if type(getattr(cfg, key)) is not bool:
                 raise ValueError(f"{key} must be boolean")
         _integer(cfg.condition_dim, "condition_dim", 1)
+        _integer(cfg.early_stopping_patience, "early_stopping_patience", 0)
         for key in ("edge_loss_weight", "delta_loss_weight", "gap_neighbor_weight"):
             _number(getattr(cfg, key), key)
         if cfg.gap_neighbor_weight < 1:

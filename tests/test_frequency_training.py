@@ -356,6 +356,51 @@ def test_formal_checkpoint_commit_interruption_recovers(data_root, tmp_path, mon
     assert result["global_step"] == 2
 
 
+def test_early_stopping_selects_best_epoch_and_survives_interruption(data_root, tmp_path, monkeypatch):
+    from training.checkpoint import read_checkpoint
+    from training.validation_population import load_population, classify_coverage
+
+    engine = fast_training(monkeypatch)
+    official = load_population()
+    pairs = [(b, sid) for b in official["bands"] for sid in official["sample_ids"]]
+    coverage = classify_coverage(pairs, official["source_sha256"], limited=False)
+    # The third evaluation is a mid-epoch pause. It cannot select best or reset patience.
+    scores = iter([5.1, 5.2, .5, 4.9, 4.9, 5.0])
+
+    def validation(*args, **kwargs):
+        score = next(scores)
+        return {**coverage, "items_seen": 4660, "items_expected": 4660, "equal_band_rmse_db": score,
+                "bands": {b: {"rmse_db": score, "mae_db": score} for b in official["bands"]}}
+
+    monkeypatch.setattr(engine, "evaluate_model", validation)
+    cfg = replace(configuration(data_root, tmp_path), epochs=10, early_stopping_patience=2)
+    out = Path(cfg.output_dir)
+    paused = engine.train_frequency(cfg, mode="execute", pause_after_steps=5)
+    assert (paused["best_validation"]["epoch"], paused["epochs_without_improvement"]) == (1, 1)
+    resumed = replace(cfg, resume=str(out / "last.pt"))
+    save = engine.atomic_save
+
+    def interrupt_final_write(state, path):
+        if state["finalized"] and state["stop_reason"] == "early_stopping":
+            raise RuntimeError("interrupted early-stop finalization")
+        save(state, path)
+
+    monkeypatch.setattr(engine, "atomic_save", interrupt_final_write)
+    with pytest.raises(RuntimeError, match="interrupted early-stop"):
+        engine.train_frequency(resumed, mode="execute")
+    monkeypatch.setattr(engine, "atomic_save", save)
+    final = engine.train_frequency(resumed, mode="execute")
+    best = read_checkpoint(out / "best.pt")
+    assert (best["epoch"], best["best_metric"]) == (3, 4.9)
+    assert (final["epoch"], final["epochs_without_improvement"], final["stop_reason"]) == (5, 2, "early_stopping")
+    report = json.loads((out / "result.json").read_text())
+    assert report["completed_epochs"] == 5
+    assert report["best_validation"] == {"checkpoint": "best.pt", "epoch": 3, "equal_band_rmse_db": 4.9,
+                                          "rmse_415mhz": 4.9, "rmse_5775mhz": 4.9}
+    assert report["validation"]["equal_band_rmse_db"] == 5.0
+    assert engine.train_frequency(resumed, mode="execute")["global_step"] == 10
+
+
 def test_scaler_fallback_when_unified_api_is_absent(data_root, tmp_path, monkeypatch):
     from training.frequency_engine import train_frequency
     legacy_scaler = torch.cuda.amp.GradScaler

@@ -118,6 +118,7 @@ def train_frequency(cfg, *, mode, max_steps=None, max_seconds=None, budget_file=
               else torch.cuda.amp.GradScaler(enabled=scale_enabled))
     step, consumed, consecutive = 0, 0, 0
     history, best_metric, validation = [], None, None
+    best_validation, epochs_without_improvement = None, 0
     pending, finalized = None, False
     if state:
         model.load_state_dict(state["model"], strict=True)
@@ -126,6 +127,9 @@ def train_frequency(cfg, *, mode, max_steps=None, max_seconds=None, budget_file=
         scaler.load_state_dict(state["scaler"])
         step, consumed, consecutive = state["global_step"], state["total_consumed"], state["consecutive_skips"]
         history, best_metric, validation = state["history"], state["best_metric"], state["validation"]
+        best_validation = state.get("best_validation")
+        if cfg.early_stopping_patience:
+            epochs_without_improvement = state["epochs_without_improvement"]
         pending, finalized = state["pending"], state["finalized"]
         restore_rng(state["rng"])
     else:
@@ -163,6 +167,7 @@ def train_frequency(cfg, *, mode, max_steps=None, max_seconds=None, budget_file=
                     "contract": input_output_contract(cfg, train_set.normalization),
                     "data_identity": {"train": data_identity(train_set), "val": data_identity(val_set)},
                     "code_identity": code, "validation": validation, "best_metric": best_metric,
+                    "best_validation": best_validation, "epochs_without_improvement": epochs_without_improvement,
                     "stop_reason": reason, "pending": pending, "finalized": finalized,
                     "history": history, "torch_version": str(torch.__version__),
                     "threads": torch.get_num_threads(), "invocation_overhead": overhead.copy()}
@@ -194,6 +199,8 @@ def train_frequency(cfg, *, mode, max_steps=None, max_seconds=None, budget_file=
             # A full cursor without an epoch increment is a terminal empty epoch.
             if consecutive >= max_skips or not len(sampler):
                 return "no_progress"
+            if cfg.early_stopping_patience and epochs_without_improvement >= cfg.early_stopping_patience:
+                return "early_stopping"
             return ledger.stop_reason() or ("epochs" if sampler.epoch >= cfg.epochs else None)
 
         def write_report(result):
@@ -202,12 +209,15 @@ def train_frequency(cfg, *, mode, max_steps=None, max_seconds=None, budget_file=
             overhead["other_seconds"] = max(0., invocation_wall - accounted -
                                             (ledger.record["seconds"] - previous_training_seconds))
             atomic_json({"stop_reason": result["stop_reason"], "global_step": step,
+                         "completed_epochs": result["epoch"],
                          "total_consumed": consumed, "budget": result["budget"],
-                         "validation": result["validation"], "overhead": overhead,
+                         "validation": result["validation"], "best_validation": result.get("best_validation"),
+                         "overhead": overhead,
                          "invocation_wall_seconds_before_report_write": invocation_wall}, output / "result.json")
 
         def finish_pending():
             nonlocal pending, finalized, validation, best_metric
+            nonlocal best_validation, epochs_without_improvement
             if not pending:
                 return
             reason = pending["reason"] or "epoch_boundary"
@@ -218,7 +228,18 @@ def train_frequency(cfg, *, mode, max_steps=None, max_seconds=None, budget_file=
                     score = selection_score(validation, require_official=True)
                     if best_metric is None or score < best_metric:
                         best_metric = score
+                        best_validation = {"checkpoint": "best.pt", "epoch": sampler.epoch,
+                                           "equal_band_rmse_db": score,
+                                           "rmse_415mhz": validation["bands"]["415"]["rmse_db"],
+                                           "rmse_5775mhz": validation["bands"]["58"]["rmse_db"]}
+                        epochs_without_improvement = 0
                         pending["write_best"] = True
+                    elif cfg.early_stopping_patience:
+                        epochs_without_improvement += 1
+                        if (epochs_without_improvement >= cfg.early_stopping_patience
+                                and pending["reason"] in (None, "paused")):
+                            reason = "early_stopping"
+                            pending.update(kind="final", reason=reason)
                 # Persist the decision BEFORE publishing best. Recovery repeats the
                 # same write with the same weights, without forgetting the minimum.
                 control_save(reason)
@@ -335,7 +356,7 @@ def train_frequency(cfg, *, mode, max_steps=None, max_seconds=None, budget_file=
                     if reason or (epoch_complete and mode == "execute"):
                         pending = {"kind": "final" if reason else "epoch", "reason": reason,
                                    "evaluated": False, "write_best": False,
-                                   "select_best": epoch_complete and mode == "execute"}
+                                   "select_best": epoch_complete and sampler.cursor == 0 and mode == "execute"}
                     if pending or epoch_complete or (save_every_steps and consumed % save_every_steps == 0):
                         save(reason or "batch_boundary")
                     loss_value = history[-1]["loss_db2"]

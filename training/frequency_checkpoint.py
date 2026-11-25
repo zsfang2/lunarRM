@@ -93,6 +93,10 @@ def validate_resume(state, cfg, train_set, val_set, execution, sampler, code):
     if state.get("torch_version") != str(torch.__version__) or state.get("threads") != torch.get_num_threads():
         raise ValueError("resume torch version/thread count mismatch")
     sampler.load_state_dict(state["sampler"])
+    if cfg.early_stopping_patience:
+        stale = state.get("epochs_without_improvement")
+        if type(stale) is not int or not 0 <= stale <= sampler.epoch:
+            raise ValueError("invalid early stopping counter")
     epoch, step, consumed = state["epoch"], state["global_step"], state["total_consumed"]
     if (any(type(x) is not int or x < 0 for x in (epoch, step, consumed, state["consecutive_skips"])) or
             epoch != sampler.epoch or epoch > cfg.epochs or

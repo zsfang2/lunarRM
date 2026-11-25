@@ -126,7 +126,9 @@ def time_requests(model, ds, cfg, device):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--checkpoint", required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--run-dir", type=Path, help="evaluate this run's validation-selected best.pt")
+    source.add_argument("--checkpoint", type=Path, help="explicit checkpoint for diagnostics")
     parser.add_argument("--data-root")
     parser.add_argument("--cache-dir")
     parser.add_argument("--device", default="cpu")
@@ -137,13 +139,16 @@ def main():
     args = parser.parse_args()
     if args.pairs_per_batch < 1 or (args.limit_pairs is not None and args.limit_pairs < 1):
         parser.error("batch and limit must be positive")
-    model, ds, state = load_inference(args.checkpoint, data_root=args.data_root, cache_dir=args.cache_dir,
+    checkpoint = args.run_dir / "best.pt" if args.run_dir else args.checkpoint
+    model, ds, state = load_inference(checkpoint, data_root=args.data_root, cache_dir=args.cache_dir,
                                       split="val", device=args.device, supervised=True)
     cfg = resolve_config(overrides=state["config"])
+    epoch = state["epoch"]
     del state
     output = destination(args.output, ds.root) if args.output else None
     report = evaluate(model, ds, args.device, args.limit_pairs, args.pairs_per_batch)
-    report["checkpoint"] = str(Path(args.checkpoint).resolve())
+    report["checkpoint"] = str(checkpoint.resolve())
+    report["checkpoint_epoch"] = epoch
     if args.time_requests:
         report["latency"] = time_requests(model, ds, cfg, args.device)
     serialized = json.dumps(report, indent=2, allow_nan=False) + "\n"
