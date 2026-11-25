@@ -119,6 +119,32 @@ def test_prediction_preflight_refuses_bad_selection_and_destinations(data_root, 
         predict_maps(checkpoint, data_root=data_root, split="test", output_dir=out / "missing-test")
 
 
+def test_requested_frequency_is_selected_before_forward(data_root, checkpoint, tmp_path_factory, monkeypatch):
+    from predict import main
+    from training import prediction
+    calls = []
+    original = prediction.forward_batch
+
+    def record(model, batch, **kwargs):
+        calls.append(batch["frequency_hz"].tolist())
+        return original(model, batch, **kwargs)
+
+    monkeypatch.setattr(prediction, "forward_batch", record)
+    output = tmp_path_factory.mktemp("single-map") / "pred"
+    main(["--checkpoint", str(checkpoint), "--split", "test", "--sample-ids", "test_terrain_00",
+          "--output-dir", str(output), "--frequency-hz", "5775000000"])
+    manifest, maps = prediction.read_manifest(output / "manifest.json")
+    assert manifest["bands"] == ["58"] and len(maps) == 1
+    saved = np.load(maps["58", "test_terrain_00"])[0]
+    dem = np.load(data_root / "test_hm.npy")[0]
+    predictor = prediction.SingleFrequencyPredictor(checkpoint)
+    np.testing.assert_allclose(predictor((11, 47), dem, 5775e6), saved, atol=1e-5)
+    assert predictor((11, 47), dem, 415e6).shape == (256, 256)
+    with pytest.raises(ValueError, match="frequency_hz"):
+        predictor((11, 47), dem, 500e6)
+    assert calls == [[5775e6], [5775e6], [415e6]]
+
+
 def test_nonfinite_model_output_never_publishes_manifest(data_root, checkpoint, tmp_path, monkeypatch):
     from training.prediction import predict_maps
     monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", True)

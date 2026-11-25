@@ -22,6 +22,7 @@ def main(argv=None):
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--sample-ids", nargs="+")
+    parser.add_argument("--frequency-hz", type=float, help="only compute and export the requested frequency")
     parser.add_argument("--template")
     parser.add_argument("--csv", help="default with prediction: OUTPUT_DIR/predictions.csv")
     args = parser.parse_args(argv)
@@ -32,7 +33,7 @@ def main(argv=None):
             if not args.template or not args.csv:
                 parser.error("--manifest requires --template and --csv")
             if any((args.data_root, args.split, args.output_dir, args.sample_ids, args.cache_dir,
-                    args.profile_backend != "numpy")):
+                    args.profile_backend != "numpy", args.frequency_hz is not None)):
                 parser.error("map export does not accept dataset/prediction arguments")
             result = export_template(args.manifest, args.template, args.csv)
         else:
@@ -42,7 +43,8 @@ def main(argv=None):
             result = predict_maps(args.checkpoint, data_root=args.data_root, split=args.split,
                                   output_dir=args.output_dir, device=args.device, batch_size=args.batch_size,
                                   sample_ids=args.sample_ids, template=args.template, csv_path=args.csv,
-                                  cache_dir=args.cache_dir, profile_backend=args.profile_backend)
+                                  cache_dir=args.cache_dir, profile_backend=args.profile_backend,
+                                  frequency_hz=args.frequency_hz)
     except (ValueError, OSError) as error:
         parser.error(str(error))
     print(json.dumps(result, indent=2))

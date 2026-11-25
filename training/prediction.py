@@ -23,6 +23,46 @@ SHAPE = (1, 256, 256)
 BANDS = list(BAND_FREQUENCIES_HZ)
 
 
+def band_for_frequency(frequency_hz):
+    for band, hz in BAND_FREQUENCIES_HZ.items():
+        if frequency_hz == hz:
+            return band
+    raise ValueError("frequency_hz must be 415000000 or 5775000000")
+
+
+class SingleFrequencyPredictor:
+    """Resident model. Each call accepts Tx (row, col), a metre DEM and frequency in Hz."""
+
+    def __init__(self, checkpoint, device="cpu"):
+        from models.network import build_model
+        from training.checkpoint import read_checkpoint
+        from training.config import resolve_config
+        from training.frequency_checkpoint import validate_format
+
+        state = read_checkpoint(checkpoint)
+        self.normalization = validate_format(state)
+        self.cfg = resolve_config(overrides={**state["config"], "device": device, "amp": False, "resume": None})
+        self.model = build_model(self.cfg)
+        self.model.load_state_dict(state["model"], strict=True)
+        self.model.to(device).eval()
+
+    @torch.inference_mode()
+    def __call__(self, tx, dem, frequency_hz):
+        from training.benchmark import prepare_from_memory
+
+        band = band_for_frequency(frequency_hz)
+        dem = np.asarray(dem)
+        if dem.shape != SHAPE[1:]:
+            raise ValueError("DEM must have shape (256, 256)")
+        device = self.cfg.device
+        with full_precision(), torch.autocast(torch.device(device).type, enabled=False):
+            batch = prepare_from_memory(dem, tx, band, self.normalization, self.cfg,
+                                        profile_backend="torch", profile_device=device)
+            result = forward_batch(self.model, batch, device=device)[0].cpu().numpy()
+        check_array(result)
+        return result[0]
+
+
 @contextmanager
 def full_precision():
     """Use FP32 kernels, restoring the caller's backend preferences afterwards."""
@@ -120,9 +160,12 @@ def read_template(path, identities):
 def read_manifest(path):
     path = Path(path).resolve()
     manifest = json.loads(path.read_text())
-    expected = {"format_version": 1, "kind": "full_pathloss_maps", "units": "dB",
-                "shape": list(SHAPE), "dtype": "float32", "flatten_order": "C", "bands": BANDS}
-    if any(manifest.get(k) != v for k, v in expected.items()):
+    expected = {"kind": "full_pathloss_maps", "units": "dB",
+                "shape": list(SHAPE), "dtype": "float32", "flatten_order": "C"}
+    bands = manifest.get("bands")
+    supported = {1: [BANDS], 2: [[band] for band in BANDS]}
+    if (bands not in supported.get(manifest.get("format_version"), [])
+            or any(manifest.get(k) != v for k, v in expected.items())):
         raise ValueError("unsupported map manifest contract")
     samples = manifest.get("sample_ids")
     if (not isinstance(samples, list) or not samples or
@@ -134,7 +177,7 @@ def read_manifest(path):
     for identity in (manifest.get("checkpoint", {}).get("sha256"), manifest.get("normalization_id")):
         if not isinstance(identity, str) or not re.fullmatch("[0-9a-f]{64}", identity):
             raise ValueError("manifest provenance identity missing")
-    expected_keys = {(band, sid) for band in BANDS for sid in samples}
+    expected_keys = {(band, sid) for band in bands for sid in samples}
     records, paths = {}, set()
     for record in manifest.get("maps", []):
         key = (record.get("band"), record.get("sample_id"))
@@ -207,7 +250,8 @@ def uncached_device_batches(dataset, indices, cfg, device, batch_size):
 
 
 def predict_maps(checkpoint, *, split, output_dir, data_root=None, device="cpu", batch_size=2,
-                 sample_ids=None, template=None, csv_path=None, cache_dir=None, profile_backend="numpy"):
+                 sample_ids=None, template=None, csv_path=None, cache_dir=None, profile_backend="numpy",
+                 frequency_hz=None):
     if split not in ("train", "val", "test") or type(batch_size) is not int or batch_size < 1:
         raise ValueError("explicit valid split and positive batch size required")
     if csv_path is not None and template is None:
@@ -216,6 +260,7 @@ def predict_maps(checkpoint, *, split, output_dir, data_root=None, device="cpu",
         raise ValueError("profile_backend must be numpy or torch")
     if profile_backend == "torch" and cache_dir is not None:
         raise ValueError("Torch profile prediction recomputes inputs; omit cache_dir")
+    requested = BANDS if frequency_hz is None else [band_for_frequency(frequency_hz)]
     checkpoint = Path(checkpoint).resolve()
     checkpoint_hash = sha256(checkpoint)
     model, dataset, state = load_inference(checkpoint, data_root=data_root, split=split, device=device, cache_dir=cache_dir)
@@ -226,7 +271,7 @@ def predict_maps(checkpoint, *, split, output_dir, data_root=None, device="cpu",
         raise ValueError("sample IDs must be nonempty, unique and present in the requested split")
     if list(dataset.bands) != BANDS:
         raise ValueError("prediction requires both declared frequency bands")
-    identities = [(band, sid) for band in BANDS for sid in selected]
+    identities = [(band, sid) for band in requested for sid in selected]
     if template is not None:
         read_template(template, set(identities))
         csv_path = destination(csv_path or output_dir / "predictions.csv", dataset.root)
@@ -235,8 +280,8 @@ def predict_maps(checkpoint, *, split, output_dir, data_root=None, device="cpu",
                 output_dir / "maps" in csv_path.parents):
             raise ValueError("CSV output overlaps map directory")
     rows = {sid: index for index, sid in enumerate(all_ids)}
-    indices = [band_index * len(all_ids) + rows[sid]
-               for band_index in range(len(BANDS)) for sid in selected]
+    indices = [dataset.bands.index(band) * len(all_ids) + rows[sid]
+               for band, sid in identities]
     if profile_backend == "torch":
         from training.config import resolve_config
         cfg = resolve_config(overrides={**state["config"], "device": device, "amp": False})
@@ -258,8 +303,9 @@ def predict_maps(checkpoint, *, split, output_dir, data_root=None, device="cpu",
     dataset.validate_inputs()
     if sha256(checkpoint) != checkpoint_hash or len(records) != len(identities):
         raise ValueError("checkpoint changed or prediction traversal incomplete")
-    manifest = {"format_version": 1, "kind": "full_pathloss_maps", "split": split, "units": "dB",
-                "shape": list(SHAPE), "dtype": "float32", "flatten_order": "C", "bands": BANDS,
+    manifest = {"format_version": 1 if frequency_hz is None else 2,
+                "kind": "full_pathloss_maps", "split": split, "units": "dB",
+                "shape": list(SHAPE), "dtype": "float32", "flatten_order": "C", "bands": requested,
                 "sample_ids": selected, "data_root": str(Path(dataset.root).resolve()), "maps": records,
                 "checkpoint": {"path": str(checkpoint), "sha256": checkpoint_hash,
                                "global_step": state["global_step"]},
