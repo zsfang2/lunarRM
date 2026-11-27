@@ -14,9 +14,9 @@ from .train import CONFIG, FREQUENCIES, ROOT
 from training.config import resolve_config
 
 
-def evaluate(root, out, device):
+def evaluate(root, out, device, map_phase="map"):
     cfg = resolve_config(CONFIG, overrides={"device": device})
-    locator, decoder, states = load_pair(root, "angle", cfg, device)
+    locator, decoder, states = load_pair(root, "angle", cfg, device, map_phase=map_phase)
     ds = Scenes(cfg, "val")
     n = np.zeros(65536, np.int64)
     totals = np.zeros((2, 6, len(n)))
@@ -67,8 +67,11 @@ if __name__ == "__main__":
     parser.add_argument("--run", type=Path, default=Path(ROOT))
     parser.add_argument("--output", type=Path, default=Path("reports/boundary_guided/diagnosis"))
     parser.add_argument("--device", default="cuda:7")
+    parser.add_argument("--map-phase", choices=("map", "map_signed_grad"), default="map")
     args = parser.parse_args()
     torch.set_num_threads(1)
     torch.cuda.set_device(args.device)
     with torch.inference_mode():
-        evaluate(args.run, args.output, args.device)
+        if args.map_phase != "map" and args.output == Path("reports/boundary_guided/diagnosis"):
+            args.output = args.run / "angle" / args.map_phase
+        evaluate(args.run, args.output, args.device, args.map_phase)

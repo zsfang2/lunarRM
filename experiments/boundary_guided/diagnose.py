@@ -30,9 +30,9 @@ class AuditScenes(Scenes):
         return dem, tx, clearance, target, mask, reference
 
 
-def load_pair(root, variant, cfg, device):
+def load_pair(root, variant, cfg, device, *, map_phase="map"):
     pair, states = [], []
-    for phase, model in (("full", Locator(variant)), ("map", MapRegressor(cfg))):
+    for phase, model in (("full", Locator(variant)), (map_phase, MapRegressor(cfg))):
         state = torch.load(root / variant / phase / "best.pt", weights_only=True, map_location="cpu")
         assert (state["phase"], state["variant"]) == (phase, variant)
         model.load_state_dict(state.pop("model"))

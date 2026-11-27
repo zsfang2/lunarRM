@@ -19,6 +19,7 @@ from data.normalization import FrozenNormalization
 from training.checkpoint import atomic_save
 from training.config import resolve_config
 from training.provenance import code_identity
+from .map_loss import GRADIENT_WEIGHT, HUBER_DELTA_DB, JUMP_DB, balanced_gradient_huber
 from .network import Locator, MapRegressor, edge_labels, geometry
 from .scenes import Scenes
 
@@ -82,12 +83,13 @@ class EdgeAP:
         return {**result, "mean_ap": sum(result.values()) / 2}
 
 
-def epoch_pass(model, loader, norm, device, *, optimizer=None, locators=None, epoch=1):
+def epoch_pass(model, loader, norm, device, *, optimizer=None, locators=None, epoch=1, signed_gradient=False):
     training = optimizer is not None
     model.train(training)
     ap = EdgeAP() if not training and locators is None else None
     sums = torch.zeros(2, 2, device=device, dtype=torch.float64)
     total_loss, updates = 0., 0
+    components = torch.zeros(4, device=device, dtype=torch.float64) if signed_gradient and training else None
     start = time.monotonic()
     for step, batch in enumerate(loader, 1):
         dem, tx, clearance, target, mask, fold = (v.to(device, non_blocking=True) for v in batch)
@@ -117,6 +119,10 @@ def epoch_pass(model, loader, norm, device, *, optimizer=None, locators=None, ep
                     if (count == 0).any():
                         continue
                     loss = (err.sum((0, 2, 3)) / count).mean()
+                    if signed_gradient:
+                        gradient, by_stratum = balanced_gradient_huber(pred, target, mask)
+                        components += torch.stack((loss.detach(), gradient.detach(), *by_stratum))
+                        loss = loss + GRADIENT_WEIGHT * gradient
                 else:
                     sums[0] += err.sum((0, 2, 3), dtype=torch.float64)
                     sums[1] += count
@@ -129,12 +135,19 @@ def epoch_pass(model, loader, norm, device, *, optimizer=None, locators=None, ep
                 total_loss += loss.item()
                 updates += 1
                 if step == 1 or step % 50 == 0:
+                    detail = (f" map_mse={components[0].item() / updates:.5f}"
+                              f" gradient_huber={components[1].item() / updates:.5f}"
+                              if components is not None else "")
                     print(f"epoch={epoch} step={step}/{len(loader)} loss={loss.item():.5f} "
-                          f"elapsed_s={time.monotonic()-start:.1f}", flush=True)
+                          f"elapsed_s={time.monotonic()-start:.1f}{detail}", flush=True)
     if training:
         if not updates:
             raise ValueError("no supervised training updates")
-        return {"train_loss": total_loss / updates, "updates": updates}
+        row = {"train_loss": total_loss / updates, "updates": updates}
+        if components is not None:
+            keys = ("train_map_mse", "train_gradient_huber", "train_jump_huber", "train_ordinary_huber")
+            row.update(zip(keys, (components / updates).tolist()))
+        return row
     if ap is not None:
         return ap.metrics()
     rmse = (sums[0] / sums[1]).sqrt().tolist()
@@ -166,7 +179,8 @@ def train(args):
     artifact = normalization.to_dict()
     norm = {k: artifact[k] for k in ("statistics", "path_statistics", "geometry_config")}
     locators, dependencies = None, {}
-    if args.phase == "map":
+    signed_gradient = args.phase == "map_signed_grad"
+    if args.phase == "map" or signed_gradient:
         model = MapRegressor(cfg)
         locators, dependencies = frozen_models(args.root, args.variant, args.device)
         metric = "mean_rmse"
@@ -184,6 +198,10 @@ def train(args):
                  "train_folds": trainset.folds, "train_identity": trainset.source.supervision_identity,
                  "val_identity": valset.source.supervision_identity, "val_inputs": valset.source.input_identity,
                  "source": source, "model_source": code["source_sha256"], "dependencies": dependencies}
+    if signed_gradient:
+        source["map_loss.py"] = hashlib.sha256(Path(__file__).with_name("map_loss.py").read_bytes()).hexdigest()
+        signature["objective"] = dict(name="balanced_signed_gradient_huber", jump_db=JUMP_DB,
+                                      huber_delta_db=HUBER_DELTA_DB, gradient_weight=GRADIENT_WEIGHT)
     identity = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
     best_epoch, history = 0, []
     best = math.inf if locators else -math.inf
@@ -223,7 +241,8 @@ def train(args):
         generator.manual_seed(cfg.seed + epoch)
         trainset.epoch = epoch
         start = time.monotonic()
-        result = epoch_pass(model, train_loader, norm, args.device, optimizer=optimizer, locators=locators, epoch=epoch)
+        result = epoch_pass(model, train_loader, norm, args.device, optimizer=optimizer, locators=locators,
+                            epoch=epoch, signed_gradient=signed_gradient)
         result.update(epoch_pass(model, val_loader, norm, args.device, locators=locators, epoch=epoch))
         value = result[metric]
         if not math.isfinite(value):
@@ -250,5 +269,5 @@ if __name__ == "__main__":
     parser.add_argument("--root", type=Path, default=Path(ROOT))
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--variant", required=True, choices=("base", "angle"))
-    parser.add_argument("--phase", required=True, choices=("full", "fold0", "fold1", "map"))
+    parser.add_argument("--phase", required=True, choices=("full", "fold0", "fold1", "map", "map_signed_grad"))
     train(parser.parse_args())

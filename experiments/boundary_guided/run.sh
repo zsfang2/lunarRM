@@ -8,6 +8,22 @@ py=${LUNAR_PYTHON:-python}
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 export CUDA_VISIBLE_DEVICES=${GPU_ID:-7}
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+if [[ ${2:-} == map_signed_grad ]]; then
+    [[ "$variant" == angle ]]
+    out="$root/$variant/map_signed_grad"
+    mkdir -p "$out"
+    exec 9>"$out/queue.lock"
+    flock -n 9 || { echo "signed-gradient run is already active"; exit 1; }
+    exec >>"$out/train.log" 2>&1
+    exec 8>"$root/map.lock"
+    flock 8
+    date -u
+    "$py" -u -m experiments.boundary_guided.train --variant "$variant" --phase map_signed_grad --root "$root"
+    "$py" -u -m experiments.boundary_guided.compare_map_objectives --root "$root"
+    "$py" -u -m experiments.boundary_guided.localized_jumps --run "$root" --map-phase map_signed_grad --output "$out" --device cuda:0
+    exit
+fi
+[[ $# == 1 ]]
 mkdir -p "$root/$variant"
 exec 9>"$root/$variant/queue.lock"
 flock -n 9 || { echo "$variant is already running"; exit 1; }
