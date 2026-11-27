@@ -3,6 +3,7 @@
 项目在频率 FiLM 基础上提供路径特征、单频训练监督与解码器容量的消融对照。
 从[根README](../README.md)运行可移植命令；实际功能子集、计时及未运行范围见下方结果记录。
 
+- [月面数据、两阶段论文与 Tx–DEM 配对误差](lunar_dataset_methods_tx_dem.md)汇总了仿真和缺测设定、固定地形换 Tx 的实测结果、地平线角裕量对照及下一轮模型验证设计。
 - [path_ablations.md](path_ablations.md)：200 epoch 基线误差分析及本轮消融依据。
 - [单频路径损耗消融](../experiments/single_frequency/README.md)包含六个训练组的运行命令、分区评估和比赛单图调用示例。
 - [prompt.md](prompt.md)：用户原始项目草稿，内容保持不变。
