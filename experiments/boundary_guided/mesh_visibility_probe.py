@@ -80,15 +80,14 @@ def depth_lookup(samples, output):
         writer.writerows(scores)
 
 
-def audit(output):
+def narrow_samples():
+    """Yield the fixed train-only sample used for the candidate-mesh audits."""
     cfg = resolve_config(CONFIG)
     source = LunarGeometryDataset(cfg.data_root, "train", include_profiles=True, cache_dir=cfg.cache_dir)
     rng = np.random.default_rng(271127)
     selected = terrain_rows(source.rows, 192, rng)
     field = source.store.array
     frequency = BAND_FREQUENCIES_HZ["58"]
-    records = []
-    samples = []
     for index in selected:
         info = source.rows[index]
         dem = field("hm")[int(info["hm_row"])]
@@ -110,13 +109,20 @@ def audit(output):
         if not cells.size:
             continue
         row, col = np.unravel_index(rng.choice(cells, min(96, len(cells)), replace=False), dem.shape)
+        dem = dem.astype(np.float64)
+        fspl = fspl_from_distance(distance_3d(dem, tx)[row, col], frequency)
+        excess = field("pl58")[index, row, col] - fspl
+        yield info, dem, tx, q, row, col, excess
+
+
+def audit(output):
+    records = []
+    samples = []
+    for info, dem, tx, q, row, col, excess in narrow_samples():
         if (q < 0).any():
             distance_to_blocked = distance_transform_edt(q >= 0)[row, col]
         else:
             distance_to_blocked = np.full(row.shape, np.inf)
-        dem = dem.astype(np.float64)
-        fspl = fspl_from_distance(distance_3d(dem, tx)[row, col], frequency)
-        excess = field("pl58")[index, row, col] - fspl
         for diagonal in (True, False):
             hits = np.zeros(row.shape, dtype=np.int64)
             for dy in (-1 / 3, 0.0, 1 / 3):
