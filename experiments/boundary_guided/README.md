@@ -38,6 +38,8 @@ A 组为 seed 42 的 `angle/map`。B 组复用 A 的两折和全训练集定位�
 
 从根目录运行 `bash experiments/boundary_guided/run.sh angle map_signed_grad`，默认物理 GPU 7。结果写入 `runs/boundary_guided/seed42/angle/map_signed_grad/`，同一入口支持从完整轮的 `last.pt` 恢复。最多 200 轮，连续 30 轮未改善即早停。训练结束后自动读取 A、B 各自的 `best.pt`，生成 `best_comparison.csv`（逐频全图、窄净空、开阔区 RMSE，窄净空边界命中和远离真实边界的假跳变率）、`best_comparison.json`（全图平均差值及按地形配对的区间），另生成 `localized_jumps.csv`，按定位器风险排名核对真实边界处的预测幅度和位置。
 
+默认种子目录的 B 组完成训练并复核最佳权重后，以 `angle_signed_grad` 写入[历次已完成实验汇总](../../reports/boundary_guided/best_results.csv)。
+
 ### 已完成的几何定位实验
 
 从官方训练集按固定种子抽取 512 块地形，验证集覆盖全部 680 块地形，每块各抽一个 Tx，每个样本使用所有共同有效的有向轴邻接位置（沿向右或向下计数，每条边只计一次）。以训练集中各几何分箱的 $q$ 均值估计跳变概率，并向上一级分箱均值收缩。两行模型在完全相同的位置训练和评价，同一个预测分数分别对照两个频率的真值。AP 按全体验证像素对汇总，同分合并，有效像素对数为 77,617,061。这里的精确定位保留轴向，容差为零。

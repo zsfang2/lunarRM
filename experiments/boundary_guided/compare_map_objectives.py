@@ -53,6 +53,36 @@ def check_pair(root):
             raise ValueError(f"A/B architecture or loader differs: {filename}")
 
 
+def record_completed_ablation(root, ledger, cfg, state):
+    """Publish the scored B checkpoint once training reached early stopping or the epoch limit."""
+    out = root / "angle" / PHASES[1]
+    with (out / "metrics.csv").open(newline="") as handle:
+        last = list(csv.DictReader(handle))[-1]
+    epoch, best_epoch = int(last["epoch"]), state["epoch"]
+    if int(last["best_epoch"]) != best_epoch:
+        raise ValueError("scored checkpoint disagrees with run history")
+    if epoch < cfg.epochs and epoch - best_epoch < cfg.early_stopping_patience:
+        return
+    loc_epoch, loc_metrics, _ = state["locator"]
+    metrics = state["metrics"]
+    row = dict(model="angle_signed_grad", seed=cfg.seed, locator_best_epoch=loc_epoch,
+               locator_mean_ap=loc_metrics["mean_ap"], map_best_epoch=best_epoch, map_last_epoch=epoch,
+               rmse415=metrics["rmse415"], rmse5775=metrics["rmse5775"], mean_rmse=metrics["mean_rmse"],
+               locator_checkpoint=str(root / "angle/full/best.pt"), map_checkpoint=str(out / "best.pt"))
+    previous = []
+    if ledger.is_file():
+        with ledger.open(newline="") as handle:
+            previous = [r for r in csv.DictReader(handle)
+                        if (r["model"], r["seed"]) != (row["model"], str(cfg.seed))]
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    tmp = ledger.with_suffix(".csv.tmp")
+    with tmp.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(row))
+        writer.writeheader()
+        writer.writerows([*previous, row])
+    tmp.replace(ledger)
+
+
 @torch.inference_mode()
 def evaluate(root, device):
     check_pair(root)
@@ -145,6 +175,8 @@ def evaluate(root, device):
     tmp = out / "best_comparison.json.tmp"
     tmp.write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
     tmp.replace(out / "best_comparison.json")
+    if root.resolve() == Path(ROOT).resolve():
+        record_completed_ablation(root, Path("reports/boundary_guided/best_results.csv"), cfg, checkpoints[1])
     print(json.dumps(summary), flush=True)
 
 
